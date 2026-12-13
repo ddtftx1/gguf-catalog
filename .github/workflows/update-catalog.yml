@@ -11,6 +11,16 @@ on:
         required: false
         default: "1"
         type: string
+      max_pages:
+        description: "覆盖 MAX_PAGES（留空=10），首次验证建议 2"
+        required: false
+        default: ""
+        type: string
+      page_size:
+        description: "覆盖 PAGE_SIZE（留空=50）"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: update-catalog
@@ -26,8 +36,8 @@ jobs:
     env:
       HF_ENDPOINT: https://hf-mirror.com
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      PAGE_SIZE: "50"
-      MAX_PAGES: "10"
+      PAGE_SIZE: ${{ github.event_name == 'workflow_dispatch' && inputs.page_size || '50' }}
+      MAX_PAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.max_pages || '10' }}
       MAX_MODELS: "2000"
       RATE_INTERVAL: "1.0"
       MAX_RETRIES: "3"
