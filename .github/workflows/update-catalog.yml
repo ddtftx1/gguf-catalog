@@ -12,22 +12,22 @@ on:
         default: "1"
         type: string
       max_pages:
-        description: "覆盖 MAX_PAGES（留空=10），首次验证建议 2"
+        description: "覆盖 MAX_PAGES（留空=400）。400 页 × 100 条 = 覆盖 4 万个仓库"
         required: false
         default: ""
         type: string
       page_size:
-        description: "覆盖 PAGE_SIZE（留空=50）"
+        description: "覆盖 PAGE_SIZE（留空=100，代码硬上限 100）"
         required: false
         default: ""
         type: string
       max_duration_sec:
-        description: "本轮时间预算秒数（留空=14400 即 4 小时）；到点主动停并标 truncated"
+        description: "每块时间预算秒数（留空=14400 即 4 小时）。4 块合计约 16 小时"
         required: false
         default: ""
         type: string
       max_requests:
-        description: "本轮请求数上限（留空=5000）；到量即停"
+        description: "每块请求数上限（留空=14400，与 4 小时 × 1 请求/秒对齐）"
         required: false
         default: ""
         type: string
@@ -39,25 +39,39 @@ concurrency:
 permissions:
   contents: write
 
+# 为什么拆成多个 job：
+#   GitHub 对单个 job 的硬上限是 6 小时（timeout-minutes 最大 360），
+#   但整个 workflow run 最长 35 天。全量 4 万仓库按 1 请求/秒约需 11 小时，
+#   单 job 装不下，所以切成 4 块串行：每块跑 4 小时，块间用 artifact 传
+#   catalog.json 与 cursor_state.json，最后统一发布一次 Release。
+#   任何一块跑完发现列表已扫到末尾（truncated=false），后续块自动跳过。
+
+env:
+  HF_ENDPOINT: https://hf-mirror.com
+  HF_TOKEN: ${{ secrets.HF_TOKEN }}
+  PAGE_SIZE: ${{ github.event_name == 'workflow_dispatch' && inputs.page_size || '100' }}
+  MAX_PAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.max_pages || '400' }}
+  MAX_MODELS: "50000"
+  RATE_INTERVAL: "1.0"
+  MAX_RETRIES: "3"
+  REFRESH_DAYS: "7"
+  # 每块的预算：4 小时略小于 job 硬上限 6 小时，留出 checkout/产物上传余量
+  MAX_DURATION_SEC: ${{ github.event_name == 'workflow_dispatch' && inputs.max_duration_sec || '14400' }}
+  MAX_REQUESTS: ${{ github.event_name == 'workflow_dispatch' && inputs.max_requests || '14400' }}
+  KEEP_KINDS: "gguf,raw"
+  INCLUDE_RAW_ONLY: "0"
+  FORCE_REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.force != '0' && '1' || '0' }}
+  STATE_DIR: ci_state
+
 jobs:
-  update:
+  # ------------------------------------------------------------------
+  # prepare：闸门 + 拉上一版基线，产出初始 artifact
+  # ------------------------------------------------------------------
+  prepare:
     runs-on: ubuntu-latest
-    # 硬上限 6 小时；脚本自身的软上限（MAX_DURATION_SEC 默认 4h）总在其之前生效。
-    timeout-minutes: 360
-    env:
-      HF_ENDPOINT: https://hf-mirror.com
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      PAGE_SIZE: ${{ github.event_name == 'workflow_dispatch' && inputs.page_size || '50' }}
-      MAX_PAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.max_pages || '10' }}
-      MAX_MODELS: "2000"
-      RATE_INTERVAL: "1.0"
-      MAX_RETRIES: "3"
-      REFRESH_DAYS: "7"
-      MAX_DURATION_SEC: ${{ github.event_name == 'workflow_dispatch' && inputs.max_duration_sec || '14400' }}
-      MAX_REQUESTS: ${{ github.event_name == 'workflow_dispatch' && inputs.max_requests || '5000' }}
-      KEEP_KINDS: "gguf,raw"
-      INCLUDE_RAW_ONLY: "0"
-      FORCE_REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.force != '0' && '1' || '0' }}
+    timeout-minutes: 20
+    outputs:
+      skip: ${{ steps.gate.outputs.skip }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -92,78 +106,91 @@ jobs:
           echo "gate baseline: ${LAST:-<none>} (tag=${TAG:-<none>})"
           LAST_GENERATED_AT="$LAST" python3 scripts/fetch_catalog.py --check-only
 
-      # 拉取上一版资产：catalog.json（合并基线）与 cursor_state.json（断点）。
-      # main 不存 catalog，缺了基线，本轮中断时无法保留已发布内容。
+      # 拉取上一版资产作为合并基线，以及上轮未跑完的断点
       - name: 恢复基线 catalog 与上轮断点
         if: steps.gate.outputs.skip == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p .ci
+          mkdir -p "$STATE_DIR"
           TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName -q '[.[] | select(.tagName | startswith("catalog-"))][0].tagName // ""' 2>/dev/null || true)
           if [ -z "$TAG" ]; then
             echo "无历史 Release，本轮为首次抓取（无基线、无断点）"
             exit 0
           fi
           URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/catalog.json"
-          if curl -sSL --max-time 300 -o .ci/baseline.json "$URL" && [ -s .ci/baseline.json ]; then
-            echo "基线已下载：$(wc -c < .ci/baseline.json) bytes（tag=$TAG）"
+          if curl -sSL --max-time 300 -o "$STATE_DIR/catalog.json" "$URL" && [ -s "$STATE_DIR/catalog.json" ]; then
+            echo "基线已下载：$(wc -c < "$STATE_DIR/catalog.json") bytes（tag=$TAG）"
           else
             echo "WARN: 基线下载失败或为空，本轮不从旧数据合并"
-            rm -f .ci/baseline.json
+            rm -f "$STATE_DIR/catalog.json"
           fi
-          if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern cursor_state.json --dir .ci 2>/dev/null && [ -s .ci/cursor_state.json ]; then
-            echo "断点已恢复：$(wc -c < .ci/cursor_state.json) bytes"
+          if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern cursor_state.json --dir "$STATE_DIR" 2>/dev/null && [ -s "$STATE_DIR/cursor_state.json" ]; then
+            echo "断点已恢复：$(wc -c < "$STATE_DIR/cursor_state.json") bytes"
           else
             echo "无上轮断点（上一轮已完成全量或首次运行），从头扫"
-            rm -f .ci/cursor_state.json
+            rm -f "$STATE_DIR/cursor_state.json"
           fi
 
-      - name: 抓取并生成 catalog.json
+      - name: 上传初始状态
+        if: steps.gate.outputs.skip == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-state
+          path: ci_state/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+
+  # ------------------------------------------------------------------
+  # chunk1..4：串行分块抓取，每块 4 小时，块间用 artifact 传状态
+  # ------------------------------------------------------------------
+  chunk1:
+    needs: prepare
+    if: needs.prepare.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: &chunk_steps
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 下载上一块的抓取状态
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-state
+          path: ci_state/
+        continue-on-error: true
+      - name: 本块抓取
         id: fetch
-        if: steps.gate.outputs.skip == 'false'
-        env:
-          BASELINE_CATALOG: .ci/baseline.json
-          STATE_FILE: .ci/cursor_state.json
-        run: python3 scripts/fetch_catalog.py
-
-      - name: 发布 Release（catalog 与断点）
-        if: steps.gate.outputs.skip == 'false'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          TAG="catalog-$(date -u +%Y%m%d)"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG 已存在，仅覆盖资产"
-          else
-            gh release create "$TAG" --title "GGUF catalog $TAG" \
-              --notes "自动生成的 GGUF 索引快照（$(date -u +%Y-%m-%dT%H:%M:%SZ)）"
-          fi
-
-          # catalog 只在有产出时覆盖；无产出时保留上一版有效数据
-          if [ "${{ steps.fetch.outputs.publish }}" = "true" ] && [ -s catalog.json ]; then
-            gh release upload "$TAG" catalog.json --clobber
-            NOTES=$(python3 -c "import json;d=json.load(open('catalog.json'));g=d['generated_at'];x=d['discovery'];print('generated_at=%s  models=%s  truncated=%s  stopped_reason=%s' % (g, d['stats']['models'], x['truncated'], x['stopped_reason']))")
-            gh release edit "$TAG" --notes "自动生成的 GGUF 索引快照（$NOTES）"
-            echo "已覆盖 catalog.json：$NOTES"
-          else
-            echo "本轮无产出，保留已有的 catalog.json 资产不动"
-          fi
-
-          # 断点无论有无产出都要发布，否则下一轮无法续跑
-          if [ -s .ci/cursor_state.json ]; then
-            gh release upload "$TAG" .ci/cursor_state.json --clobber
-            echo "已发布 cursor_state.json（用于下一轮续跑）"
-          fi
-
-      - name: 作业汇总补充
-        if: steps.gate.outputs.skip == 'false' && always()
+        run: python3 scripts/fetch_catalog.py --out "$STATE_DIR/catalog.json" --state-file "$STATE_DIR/cursor_state.json" --baseline "$STATE_DIR/catalog.json"
+      - name: 上传本块结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-state
+          path: ci_state/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 7
+      - name: 本块汇总
+        if: always()
         run: |
           {
             echo ""
-            echo "### 发现进度"
+            echo "### 本块结果"
             echo ""
             echo "| 项 | 值 |"
             echo "| --- | --- |"
@@ -172,7 +199,115 @@ jobs:
             echo "| truncated | ${{ steps.fetch.outputs.truncated }} |"
             echo "| duration_sec | ${{ steps.fetch.outputs.duration_sec }} |"
             echo "| pending_left | ${{ steps.fetch.outputs.pending_left }} |"
-            echo "| publish | ${{ steps.fetch.outputs.publish }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  chunk2:
+    needs: chunk1
+    if: needs.chunk1.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk3:
+    needs: chunk2
+    if: needs.chunk2.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk4:
+    needs: chunk3
+    if: needs.chunk3.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  # ------------------------------------------------------------------
+  # publish：四块全部结束后统一发布一次
+  # ------------------------------------------------------------------
+  publish:
+    needs: [prepare, chunk1, chunk2, chunk3, chunk4]
+    if: always() && needs.prepare.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 下载最终状态
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-state
+          path: ci_state/
+        continue-on-error: true
+
+      - name: 发布 Release（catalog 与断点）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ ! -s "$STATE_DIR/catalog.json" ]; then
+            echo "无 catalog 产出（四块均未成功抓取），保留已有资产不动"
+            exit 0
+          fi
+          TAG="catalog-$(date -u +%Y%m%d)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，仅覆盖资产"
+          else
+            gh release create "$TAG" --title "GGUF catalog $TAG" \
+              --notes "自动生成的 GGUF 索引快照（$(date -u +%Y-%m-%dT%H:%M:%SZ)）"
+          fi
+
+          cp "$STATE_DIR/catalog.json" catalog.json
+          gh release upload "$TAG" catalog.json --clobber
+          NOTES=$(python3 -c "import json;d=json.load(open('catalog.json'));g=d['generated_at'];x=d.get('discovery',{});print('generated_at=%s  models=%s  truncated=%s  stopped_reason=%s' % (g, d['stats']['models'], x.get('truncated'), x.get('stopped_reason')))")
+          gh release edit "$TAG" --notes "自动生成的 GGUF 索引快照（$NOTES）"
+          echo "已覆盖 catalog.json：$NOTES"
+
+          if [ -s "$STATE_DIR/cursor_state.json" ]; then
+            gh release upload "$TAG" "$STATE_DIR/cursor_state.json" --clobber
+            echo "已发布 cursor_state.json（用于下一轮续跑）"
+          fi
+
+      - name: 全部块汇总
+        if: always()
+        run: |
+          {
+            echo ""
+            echo "### 分块汇总"
+            echo ""
+            echo "| 块 | requests_used | stopped_reason | truncated | duration_sec | pending_left |"
+            echo "| --- | --- | --- | --- | --- | --- |"
+            echo "| chunk1 | ${{ needs.chunk1.outputs.requests_used }} | ${{ needs.chunk1.outputs.stopped_reason }} | ${{ needs.chunk1.outputs.truncated }} | ${{ needs.chunk1.outputs.duration_sec }} | ${{ needs.chunk1.outputs.pending_left }} |"
+            echo "| chunk2 | ${{ needs.chunk2.outputs.requests_used }} | ${{ needs.chunk2.outputs.stopped_reason }} | ${{ needs.chunk2.outputs.truncated }} | ${{ needs.chunk2.outputs.duration_sec }} | ${{ needs.chunk2.outputs.pending_left }} |"
+            echo "| chunk3 | ${{ needs.chunk3.outputs.requests_used }} | ${{ needs.chunk3.outputs.stopped_reason }} | ${{ needs.chunk3.outputs.truncated }} | ${{ needs.chunk3.outputs.duration_sec }} | ${{ needs.chunk3.outputs.pending_left }} |"
+            echo "| chunk4 | ${{ needs.chunk4.outputs.requests_used }} | ${{ needs.chunk4.outputs.stopped_reason }} | ${{ needs.chunk4.outputs.truncated }} | ${{ needs.chunk4.outputs.duration_sec }} | ${{ needs.chunk4.outputs.pending_left }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 失败汇总

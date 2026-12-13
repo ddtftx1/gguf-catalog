@@ -96,6 +96,40 @@ if catalog.get("discovery", {}).get("truncated"):
 缓存策略不受影响：仍是 **7 天缓存 + 拉取失败沿用旧缓存**。
 `truncated` 不改变缓存时长 —— 若因 `truncated=true` 就缩短缓存，会给 GitHub 带来无意义的重复拉取。
 
+### 单 job 6 小时装不下全量，所以拆成 4 块串行
+
+HF 上 `filter=gguf` 的仓库实测超过 **40000** 个。全量抓完约需 40000+ 次请求，
+按 1 请求/秒算就是 11 小时以上 —— 而 GitHub 对**单个 job** 的硬上限是 6 小时
+（`timeout-minutes` 最大 360）。整个 workflow run 最长 35 天，但那是跨 job 的墙钟时间，
+不能让单个 job 超过 6 小时。
+
+因此 workflow 拆成 6 个 job：
+
+```
+prepare（闸门 + 拉基线，~1 分钟）
+   └─> chunk1（4 小时）  ──> chunk2（4 小时）  ──> chunk3（4 小时）  ──> chunk4（4 小时）
+                                                                        └─> publish（发布）
+```
+
+- 块间用 `actions/upload-artifact` / `download-artifact` 传 `ci_state/`（含 catalog 与断点）。
+- 任一 block 跑完发现 `truncated=false`（列表扫到末尾且 pending 清空），后续块自动跳过。
+- 四块合计约 **16 小时**理论预算，足够覆盖 4 万个仓库还有余量。
+- 发布只在最后做一次，避免中间态资产被覆盖。
+
+本地复现这个串行行为（桩 1200 仓库、每块 200 请求上限）实测：
+
+```
+chunk1 → 176   truncated=True  max_requests
+chunk2 → 376   truncated=True  max_requests
+chunk3 → 576   …
+chunk4 → 776   …
+chunk5 → 976   …
+chunk6 → 1176  …
+chunk7 → 1200  truncated=False completed（断点重置）
+```
+
+每块都是接上一块的 `pending` 继续，模型数单调递增，没有重扫。
+
 ### 怎么让它跑得更完整
 
 手动 dispatch 多轮，每轮吃一部分。断点存在 `cursor_state.json` 里，随 Release 资产一起发布，
