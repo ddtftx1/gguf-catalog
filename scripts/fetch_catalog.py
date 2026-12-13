@@ -436,7 +436,12 @@ def build_taxonomy_index(models, tax):
     for kid, name, _pts, _tgs, _rx in tax.kinds:
         kinds[kid] = _blank(name)
     arches = {aid: _blank(tax.arch_names.get(aid, aid)) for aid in tax.arch_names}
-    opens = {lv: _blank(lv) for lv in ("fully-open", "open-weights", "unknown")}
+    open_names = {
+        "fully-open": "完全开源（代码+权重+数据）",
+        "open-weights": "仅开放权重",
+        "unknown": "未标注",
+    }
+    opens = {lv: _blank(open_names.get(lv, lv)) for lv in open_names}
 
     ordered = sorted(models, key=lambda m: -int(m.get("downloads") or 0))
     for m in ordered:
@@ -456,7 +461,7 @@ def build_taxonomy_index(models, tax):
             aslot["repo_ids"].append(rid)
 
         lv = m.get("openness") or tax.default_openness
-        oslot = opens.setdefault(lv, _blank(lv))
+        oslot = opens.setdefault(lv, _blank(open_names.get(lv, lv)))
         oslot["count"] += 1
         oslot["downloads"] += dl
         oslot["repo_ids"].append(rid)
