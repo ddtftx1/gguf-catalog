@@ -16,6 +16,7 @@
 - [缓存策略](#缓存策略别每次启动都下-32-mb) — TTL、条件请求、降级
 - [维护者：改规则](#维护者改规则) — 加家族、加分类、正则检查清单
 - [维护者：本地跑一遍](#维护者本地跑一遍) — 闸门、试跑、全量、长尾
+- [分批推进与断点续跑](#分批推进与断点续跑) — `discovery`、时间预算、cursor_state、多轮补长尾
 - [维护者：CI 与发布](#维护者ci-与发布) — 触发、两道闸门、失败保留
 - [排查表](#排查表) — 客户端 / 数据 / CI 三类现象
 - [FAQ](#faq)
@@ -467,6 +468,172 @@ MAX_PAGES=40 PAGE_SIZE=50 python3 scripts/fetch_catalog.py --out catalog-long.js
 
 ---
 
+## 分批推进与断点续跑
+
+本节对应「匿名模式下不可能一次跑完」这个事实。不是可选项，是本仓库的工作方式。
+
+### 先看结论
+
+| 你看到的 | 意味着什么 | 你该怎么做 |
+| --- | --- | --- |
+| `truncated: false` 且 `stopped_reason: completed` | 本轮扫到了列表末尾，没有剩余待处理仓库 | 正常使用 |
+| `truncated: true` + `stopped_reason: max_duration` | 时间用完了，还有仓库没抓 | 再 dispatch 一轮，会自动续跑 |
+| `truncated: true` + `stopped_reason: max_requests` | 请求数到上限了 | 再 dispatch 一轮，或调大 `max_requests` |
+| 没有 `discovery` 字段 | 旧版 catalog（本机制上线前生成的） | 等下一轮或手动 dispatch 一次 |
+
+### `discovery` 字段完整语义
+
+```json
+"discovery": {
+  "mode": "anonymous",
+  "truncated": true,
+  "stopped_reason": "max_duration",
+  "duration_sec": 14403,
+  "requests_used": 3184,
+  "resume_from": "eyJkb2N1bWVudCI6MTIzNDV9"
+}
+```
+
+- **`mode`**：`anonymous` = 未发送 `Authorization` 头；`token` = 配了 `HF_TOKEN`。
+  两者都合法，区别只是限流门槛。本仓库默认 `anonymous`。
+- **`truncated`**：唯一的「是否完整」判据。`true` 就表示还有东西没抓。
+- **`stopped_reason`**：四个值。`completed` 是唯一表示「跑完了」的。
+  其余三个（`max_duration` / `max_requests` / `rate_limited`）都意味着下轮继续。
+- **`duration_sec`**：整数秒。用于判断预算是否合理（若每轮都卡在 14400，说明需要更多轮次或更大预算）。
+- **`requests_used`**：实际发出数，包含重试。可用来反推匿名配额消耗。
+- **`resume_from`**：本轮起始的列表 cursor。空串表示从头部开始。
+  注意它记录的是起点，不是终点；要看终点请读 `cursor_state.json`。
+
+### 断点存在哪里：`cursor_state.json`
+
+这是 Release 的第二个资产，与 `catalog.json` 并列。结构：
+
+```json
+{
+  "schema": 1,
+  "updated_at": "2026-12-14T02:11:20Z",
+  "list_cursor": null,
+  "list_pages_done": 0,
+  "pending": [ { "repo_id": "org/model-007", "downloads": 9930 } ],
+  "done": [ "org/model-000", "org/model-001" ]
+}
+```
+
+| 字段 | 作用 |
+| --- | --- |
+| `list_cursor` | 列表分页断点。`null` = 列表已扫到末尾 |
+| `list_pages_done` | 已完成的列表页数（仅审计用） |
+| `pending` | 已发现但还没拉文件树的仓库（含完整元数据，不必重查列表） |
+| `done` | 已处理完的 repo_id（含跳过的），永远不会重复抓 |
+
+关键设计：发现与抓取分两个阶段。
+
+```
+阶段 1（列表）-> 把发现的仓库全部写入 pending -> 立即落盘
+阶段 2（树）  -> 从 pending 逐条消费 -> 每条成功后从 pending 移除、加入 done -> 定期落盘
+```
+
+所以即使阶段 2 只跑了 6 个就超时，这 6 个已经在 `done` 里，`pending` 剩 34 个，
+下一轮直接从这 34 个继续，不会重新扫列表，也不会重抓已完成的 6 个。
+
+### 手动多轮补长尾
+
+```bash
+# 第 1 轮：默认 4 小时预算 / 5000 请求
+gh workflow run update-catalog.yml -f force=1
+
+# 等它跑完，看结果
+gh run list --repo ddtftx1/gguf-catalog --limit 1
+
+# 第 2 轮：同样的命令，会自动从上次断点续
+gh workflow run update-catalog.yml -f force=1
+```
+
+不需要手动传断点。workflow 会在「恢复基线 catalog 与上轮断点」这一步
+从最新 `catalog-*` Release 下载 `cursor_state.json`，注入到 `.ci/`。
+
+重复 dispatch 直到 `truncated` 变成 `false`。届时 `cursor_state.json` 会被重置为空，
+下次从头扫（因为上一轮已经确认扫到了末尾）。
+
+### 调预算
+
+| 目标 | 参数 | 注意 |
+| --- | --- | --- |
+| 单轮跑久一点 | `-f max_duration_sec=18000` | 上限 21600（=6h），超了 job 先被 kill |
+| 单轮多发请求 | `-f max_requests=8000` | 匿名 500/5min 窗口是硬墙，并发不了 |
+| 只验证流程 | `-f max_duration_sec=60 -f max_pages=2 -f page_size=12` | 快，但别让它覆盖当天全量资产（见下） |
+
+不要为了「跑完」把 `max_duration_sec` 调到 6 小时以上 ——
+workflow 的 `timeout-minutes: 360` 会先把 job 杀掉，被杀时不会写 catalog，
+反而浪费一轮。要更长的覆盖就多跑几轮。
+
+### 本地跑（不经 CI）
+
+```bash
+cd ~/工作区集合/gguf-catalog
+
+# 第一轮：只给 10 秒，故意中断
+MAX_DURATION_SEC=10 MAX_PAGES=100 PAGE_SIZE=50 \
+  python3 scripts/fetch_catalog.py --force \
+  --out /tmp/c1.json --state-file /tmp/st.json
+
+# 看断点
+python3 -c "import json;s=json.load(open('/tmp/st.json'));print('pending',len(s['pending']),'done',len(s['done']))"
+
+# 第二轮：给足预算，从断点续
+MAX_DURATION_SEC=600 MAX_PAGES=100 PAGE_SIZE=50 \
+  python3 scripts/fetch_catalog.py --force \
+  --out /tmp/c1.json --state-file /tmp/st.json \
+  --baseline /tmp/c1.json
+```
+
+`--baseline` 把上一轮的模型并进来。不加它，第二轮产出的 catalog 只含本轮抓到的模型，
+数量会看起来「倒退」——这是本地跑最容易踩的坑（CI 里已自动处理）。
+
+### 小规模验证会污染当天资产（重要）
+
+`TAG = catalog-$(date -u +%Y%m%d)`，同一天只有一个 tag，`gh release upload --clobber` 直接覆盖。
+所以用 `max_pages=2 page_size=12` 验证流程，会把当天的全量资产换成 24 个模型的残片。
+
+规避方式（任选）：
+
+1. 验证时不发布：本地跑脚本，不发 Release。
+2. 验证后立即再 dispatch 一轮全量覆盖回来。
+3. 改 tag 命名加时间后缀（需改 workflow，本仓库当前不做）。
+
+### 429 为什么不会卡死
+
+旧版行为：等 `RateLimit t=` 秒 -> 睡 -> 再叠加 `RATE_INTERVAL` 间隔 -> 重发。
+实际等待 = 响应头值 + 1 秒 + `RATE_INTERVAL`，在密集 429 时会越等越慢。
+
+现在：
+
+```
+收到 429/503
+  -> 读 Retry-After（秒数或 HTTP-date）
+  -> 读 RateLimit 的 t=
+  -> 读 RateLimit-Policy 的 w=
+  -> 都没有才指数退避
+  -> 检查剩余预算能否睡下；睡不下直接结束本轮（不做无意义的等待）
+  -> 预算够 -> 精确 sleep -> 立即重发（不叠加 interval）
+```
+
+单请求仍有 `MAX_RETRIES=3` 兜底，避免某个 URL 永远 429 时死循环；
+但整体循环的上限是时间，不是次数——这才是「按时间预算推进」的核心。
+
+### cursor_state 并发写冲突
+
+不做跨进程文件锁。理由与边界：
+
+- CI 侧：`concurrency.group: update-catalog` + `cancel-in-progress: false`，
+  同一时刻只有一个 run，天然串行。
+- 本地侧：不要与 CI 同时跑。两个进程各自 `os.replace` 写同一个文件，
+  后写者赢，表现为断点回退（重新抓一遍已完成的部分）。
+- 损坏风险：用 `tmp + os.replace` 原子替换，不会出现半截 JSON。
+  即使文件真的坏了，`load()` 会当作「没有状态」从头开始，不会崩。
+
+---
+
 ## 维护者：CI 与发布
 
 ### 触发方式
@@ -510,7 +677,7 @@ updatedAt     2026-12-13T06:18:48Z   ← 资产被上传/覆盖的时刻
 | 失败点 | 行为 |
 | --- | --- |
 | 列表拉取失败 | `return 10`，不写文件 |
-| 没有可用模型 | `return 12`，保留上一版 |
+| 本轮无产出（一个模型也没抓到） | `publish=false`，正常退出（exit 0），不覆盖已有资产 |
 | `gguf_files == 0` | `return 13`，保留上一版 |
 | 写入用 `os.replace` | 原子替换，不会留下半截文件 |
 

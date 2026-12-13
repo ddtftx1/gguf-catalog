@@ -43,6 +43,83 @@ catalog.json
 - 单仓库 404/超时只跳过并记日志，不中断整体。
 - 只取头部页（`MAX_PAGES` 默认 10，`PAGE_SIZE` 默认 50），不做全站遍历。
 
+## 匿名发现模式与分批推进
+
+本仓库不配置 `HF_TOKEN`，全程匿名访问 hf-mirror。因此发现阶段不是「一次跑完」，
+而是「按时间预算分批推进」。理解这一点对正确消费数据很重要。
+
+### 不保证全量覆盖
+
+匿名模式下，上游有 500 请求 / 5 分钟窗口限制。长尾模型不会在第一轮就出现，
+而是随着多轮发现逐步收录。**任何时刻拿到手的是一个快照，不是一个完整的全集。**
+
+### truncated 是语义字段，不是错误码
+
+`catalog.json` 顶层有 `discovery` 对象：
+
+```json
+{
+  "mode": "anonymous",
+  "truncated": true,
+  "stopped_reason": "max_duration",
+  "duration_sec": 14523,
+  "requests_used": 3184,
+  "resume_from": "eyJkb2N1bWVudCI6MTIzNDV9"
+}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `mode` | `anonymous`（无 token，默认）或 `token`（配了 Secret） |
+| `truncated` | **true 表示本轮不完整**，还有仓库没抓完，下轮会继续 |
+| `stopped_reason` | `completed` / `max_duration` / `max_requests` / `rate_limited` |
+| `duration_sec` | 本轮实际耗时（秒，整数） |
+| `requests_used` | 本轮实际发出的请求数 |
+| `resume_from` | 本轮起始的列表 cursor（空串 = 从列表头部开始） |
+
+**`generated_at` 是「本文件何时生成」，不是「全量何时扫完」。** 当 `truncated=true` 时，
+它只代表这一批的时间戳。消费端不要用它判断「数据是否已完整」。
+
+### 客户端应如何对待 truncated
+
+```python
+if catalog.get("discovery", {}).get("truncated"):
+    # 数据可用，但知道它不全。适合：正常展示 + 在 UI 角落提示"索引仍在扩充"
+    # 不适合：断言"某个模型不存在"，或把它当作 HF 全站的权威列表
+    pass
+```
+
+缓存策略不受影响：仍是 **7 天缓存 + 拉取失败沿用旧缓存**。
+`truncated` 不改变缓存时长 —— 若因 `truncated=true` 就缩短缓存，会给 GitHub 带来无意义的重复拉取。
+
+### 怎么让它跑得更完整
+
+手动 dispatch 多轮，每轮吃一部分。断点存在 `cursor_state.json` 里，随 Release 资产一起发布，
+下一轮自动接着上次的位置继续（详见 [USAGE.md](USAGE.md#分批推进与断点续跑)）。
+
+```bash
+# 每轮 4 小时预算（默认），跑到 5000 请求为止
+gh workflow run update-catalog.yml -f force=1
+
+# 单轮更长的预算（注意 job 硬上限 6 小时）
+gh workflow run update-catalog.yml -f force=1 \
+  -f max_duration_sec=18000 -f max_requests=8000
+```
+
+### 429 处理
+
+遇到 429/503 时**按响应头等待，不写死常数**：
+
+1. `Retry-After`（秒数或 HTTP-date）
+2. `RateLimit: "api";r=0;t=144` 里的 `t=`
+3. `RateLimit-Policy: ...w=300` 里的 `w=`
+4. 以上均缺失才用指数退避（兼容兜底）
+
+等待期间不叠加固定限速间隔，等完立即重发。单请求仍有 `MAX_RETRIES` 上限，
+但**整体循环的上限是时间，不是次数**。若响应头要求的等待超过剩余预算，
+直接结束本轮（`stopped_reason=max_duration`）而不是睡到超时被 kill。
+
+
 ## 客户端消费顺序
 
 1. `https://github.com/{owner}/gguf-catalog/releases/latest/download/catalog.json`（唯一远端通道）
@@ -53,7 +130,11 @@ catalog.json
 ## 失败保留策略
 
 - 生成失败 → 脚本非零退出 → workflow 后续步骤（发布 Release）不执行。
-- 永远不会落下空 catalog：`families: []`、无模型、`gguf` 文件数为 0 时脚本直接报错退出，不写文件。
+- 永远不会落下空 catalog：`families: []`、无模型、`gguf` 文件数为 0 时脚本不写文件。
+- **预算到点不是失败**：`max_duration` / `max_requests` 触发时正常退出（exit 0），
+  写出的 catalog 标 `truncated=true`，已抓到的内容照常发布 —— 这是设计行为，不是异常。
+- **无产出时不覆盖**：本轮一个模型都没抓到时，`publish=false`，workflow 不动已有
+  `catalog.json` 资产（但 `cursor_state.json` 仍会更新，保证下轮能续跑）。
 - 写入是原子的：先写 `catalog.json.tmp` 再 `os.replace`，中途崩溃不会损坏旧文件。
 - 失败原因只进 workflow 日志与 job summary，不写入 catalog。
 - 新目录第一次跑完之后，旧 Release 不会被删除，`releases/latest` 自动指向最新的那个。
@@ -129,6 +210,10 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 | `MAX_MODELS` | `2000` | 仓库数安全上限 |
 | `RATE_INTERVAL` | `1.0` | 请求间隔秒（硬下限 0.5） |
 | `MAX_RETRIES` | `3` | 429/网络错误重试次数 |
+| `MAX_DURATION_SEC` | `14400` | 本轮时间预算（秒）。到点主动停，标 `truncated=true`、`stopped_reason=max_duration` |
+| `MAX_REQUESTS` | `5000` | 本轮请求数上限。到量即停，标 `stopped_reason=max_requests` |
+| `STATE_FILE` | `<repo>/cursor_state.json` | 断点状态文件路径 |
+| `BASELINE_CATALOG` | 空 | 上一版 catalog 路径，用于分批合并；CI 从 Release 下载到 `.ci/baseline.json` |
 | `REFRESH_DAYS` | `7` | 刷新周期（天） |
 | `HTTP_TIMEOUT` | `30` | 单请求超时秒 |
 | `KEEP_KINDS` | `gguf,raw` | 收录的文件类型 |
@@ -164,8 +249,8 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 ## 已知限制
 
 1. 镜像分页行为可能变：若 hf-mirror 不再返回 `Link: rel="next"`，脚本会在第一页后停止（宁可少取，不盲翻）。
-2. CI 出口 IP 共享：匿名限流更严，所以必须配 `HF_TOKEN` Secret；仍然保守串行。
-3. `MAX_PAGES` 只覆盖头部热门前 500 个仓库（默认 10*50），长尾不在本仓库解决。
+2. CI 出口 IP 共享：匿名限流更严。本仓库的应对是不配 token、靠时间预算分批推进，而不是提高并发或轮换出口。配了 `HF_TOKEN` 也能跑（`discovery.mode` 会变成 `token`），但非必需。
+3. `MAX_PAGES` 只覆盖头部热门前 500 个仓库（默认 10*50）。长尾靠多轮分批发现逐步收录，不保证一次跑全；任何时刻的 catalog 都只是快照。
 4. catalog 体积随仓库数线性增长（每个 gguf 文件一条），未来可考虑拆成 `index.json + families/<name>.json` 分片。
 5. 家族/量化归类是启发式：文件名不规范的仓库会落到 `其他/未归类` 或 `UNKNOWN`。
 6. 三重标签均为启发式：`kind` 依赖 HF `pipeline_tag`，作者未填时退到 `tags` 或名称正则，仍可能落到 `other`；`arch` 靠仓库名/文件名正则；`openness` 靠组织白名单，新模型需手动维护。
@@ -174,3 +259,6 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 9. main 不存 catalog，分发只走 Release asset；jsDelivr 兑底通道已移除。7 天闸门的基准取最近一次 `catalog-*` Release 资产内容里的 `generated_at`（Range 读头部 4KB），不是 asset 的 `updatedAt`——后者是上传时间，手动覆盖/恢复资产时会失真。
 10. `INCLUDE_RAW_ONLY=1` 时 catalog 会包含纯原始权重仓库（`kind=raw`，无 gguf 文件），工具箱前端必须提示“需先 convert_hf_to_gguf.py 转换”。
 11. 若 60 天内没有任何成功 catalog 提交，GitHub 会暂停 schedule；正常每周更新不会触发，若长期停更需要手动 dispatch 一次恢复。
+12. **6 小时硬上限**：workflow `timeout-minutes: 360`。脚本软上限 `MAX_DURATION_SEC` 默认 4 小时，总在硬上限之前生效；把 `max_duration_sec` 设到 21600 以上没有意义，job 会先被 GitHub 杀掉。
+13. **匿名 500 请求 / 5 分钟窗口**：这是上游硬限制。预算再大也不能突破，只能等窗口滚动。实际吞吐约 1 请求/秒（`RATE_INTERVAL=1.0`），4 小时约能发 14000 个请求，但 `MAX_REQUESTS` 默认 5000 会先到。
+14. **cursor_state 并发冲突**：不做跨进程锁。workflow 侧有 `concurrency.group: update-catalog`（`cancel-in-progress: false`）保证单实例串行；本地手动跑时不要与 CI 同时跑，否则后写入者覆盖先写入者，表现为断点回退（不会损坏 catalog，只是多抓一遍）。

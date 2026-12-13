@@ -1,5 +1,9 @@
 # 抓取产物不进 main（只作为 Release asset 分发）
 catalog.json
+cursor_state.json
+
+# CI 运行时中间目录（基线 catalog / 断点）
+.ci/
 
 # 抓取过程中的中间文件
 catalog.json.tmp
