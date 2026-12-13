@@ -37,6 +37,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import families as families_mod  # noqa: E402
 import quant as quant_mod  # noqa: E402
+import taxonomy as taxonomy_mod  # noqa: E402
 
 SCHEMA_VERSION = 1
 DEFAULT_ENDPOINT = "https://hf-mirror.com"
@@ -51,6 +52,8 @@ BASE_PARAMS = [
     ("expand", "downloads"),
     ("expand", "likes"),
     ("expand", "sha"),
+    ("expand", "pipeline_tag"),
+    ("expand", "tags"),
 ]
 
 
@@ -356,6 +359,8 @@ def collect_models(client, args, endpoint):
                 "likes": int(item.get("likes") or 0),
                 "last_modified": str(item.get("lastModified") or item.get("createdAt") or ""),
                 "sha": str(item.get("sha") or ""),
+                "pipeline_tag": str(item.get("pipeline_tag") or ""),
+                "tags": [t for t in (item.get("tags") or []) if isinstance(t, str)],
             }
             if len(models) >= args.max_models:
                 break
@@ -366,7 +371,7 @@ def collect_models(client, args, endpoint):
     return models, pages
 
 
-def build_models(client, endpoint, raw_models, keep_kinds, include_raw_only=False):
+def build_models(client, endpoint, raw_models, keep_kinds, include_raw_only=False, tax=None):
     """逐个仓库拉文件树；单仓库失败只跳过。
 
     include_raw_only=False（默认）：只收含 .gguf 的仓库，符合 llama.cpp 工具箱定位。
@@ -393,6 +398,8 @@ def build_models(client, endpoint, raw_models, keep_kinds, include_raw_only=Fals
             continue
         model = dict(meta)
         model["files"] = files
+        if tax is not None:
+            model.update(tax.describe(model))
         models.append(model)
         if index % 20 == 0 or index == total:
             log("进度 %d/%d，已收录 %d" % (index, total, len(models)))
@@ -415,6 +422,54 @@ def group_families(models, matcher):
     families.sort(key=lambda fam: (-fam["downloads"], fam["name"]))
     families.sort(key=lambda fam: fam["name"] == default_family)
     return families
+
+
+def build_taxonomy_index(models, tax):
+    """按 kind / arch / openness 三个维度建立索引，供前端直接筛选。
+    每个维度：{"<id>": {"name": str, "count": int, "downloads": int, "repo_ids": [...]}}
+    repo_ids 按 downloads 降序，便于前端「看某类里最热的是哪些」。
+    """
+    def _blank(name):
+        return {"name": name, "count": 0, "downloads": 0, "repo_ids": []}
+
+    kinds = {}
+    for kid, name, _pts, _tgs, _rx in tax.kinds:
+        kinds[kid] = _blank(name)
+    arches = {aid: _blank(tax.arch_names.get(aid, aid)) for aid in tax.arch_names}
+    opens = {lv: _blank(lv) for lv in ("fully-open", "open-weights", "unknown")}
+
+    ordered = sorted(models, key=lambda m: -int(m.get("downloads") or 0))
+    for m in ordered:
+        rid = m.get("repo_id") or ""
+        dl = int(m.get("downloads") or 0)
+
+        kid = m.get("kind") or tax.default_kind
+        slot = kinds.setdefault(kid, _blank(tax.kind_names.get(kid, kid)))
+        slot["count"] += 1
+        slot["downloads"] += dl
+        slot["repo_ids"].append(rid)
+
+        for aid in m.get("arch") or [tax.default_arch]:
+            aslot = arches.setdefault(aid, _blank(tax.arch_names.get(aid, aid)))
+            aslot["count"] += 1
+            aslot["downloads"] += dl
+            aslot["repo_ids"].append(rid)
+
+        lv = m.get("openness") or tax.default_openness
+        oslot = opens.setdefault(lv, _blank(lv))
+        oslot["count"] += 1
+        oslot["downloads"] += dl
+        oslot["repo_ids"].append(rid)
+
+    # 只保留有命中的维度，按 downloads 降序
+    def _compact(d, keep_names=False):
+        return {k: v for k, v in sorted(d.items(), key=lambda kv: -kv[1]["downloads"]) if v["count"] > 0}
+
+    return {
+        "kinds": _compact(kinds),
+        "architectures": _compact(arches),
+        "openness": _compact(opens),
+    }
 
 
 def write_summary(status, note, catalog, elapsed, skipped):
@@ -501,7 +556,8 @@ def main(argv=None):
         write_summary("失败", "未发现任何模型", None, time.time() - started, [])
         return 11
 
-    models, skipped = build_models(client, endpoint, raw_models, keep_kinds, args.include_raw_only)
+    tax = taxonomy_mod.get_taxonomy()
+    models, skipped = build_models(client, endpoint, raw_models, keep_kinds, args.include_raw_only, tax)
     if not models:
         log("错误：没有任何可用模型，保留上一版 catalog.json")
         write_summary("失败", "没有任何可用模型", None, time.time() - started, skipped)
@@ -521,6 +577,7 @@ def main(argv=None):
         write_summary("失败", "gguf 文件数为 0", None, time.time() - started, skipped)
         return 13
 
+    taxonomy_index = build_taxonomy_index(models, tax)
     generated = now_utc()
     catalog = {
         "schema": SCHEMA_VERSION,
@@ -535,7 +592,11 @@ def main(argv=None):
             "pages": pages,
             "requests": client.requests,
             "skipped_repos": len(skipped),
+            "kinds": len(taxonomy_index["kinds"]),
+            "architectures": len(taxonomy_index["architectures"]),
+            "openness": len(taxonomy_index["openness"]),
         },
+        "taxonomy_index": taxonomy_index,
         "families": families,
     }
 

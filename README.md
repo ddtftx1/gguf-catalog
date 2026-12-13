@@ -10,8 +10,10 @@
 
 ```
 catalog.json
+├─ taxonomy_index       三重分类索引（kind / architectures / openness）
 └─ families[]           家族（Qwen / Llama / DeepSeek ...）
    └─ models[]          repo_id + downloads + last_modified
+      │                 + kind / arch[] / openness（三重标签）
       └─ files[]        每个 .gguf / raw 权重：path, size, quant_label, sha256
 ```
 
@@ -87,8 +89,17 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 | `endpoint` | 实际使用的镜像地址 |
 | `stats` | `families/models/files/gguf_files/pages/requests/skipped_repos` |
 | `families[]` | 家族数组，按总 downloads 降序，`其他/未归类` 固定最后 |
+| `taxonomy_index` | 三重分类索引：`kinds` / `architectures` / `openness`，每项含 `name`、`count`、`downloads`、`repo_ids` |
 
 `families[]`：`name`、`downloads`（家族总量）、`models[]`（按 downloads 降序）。
+
+`models[]` 的三重标签：
+
+| 字段 | 取值 | 依据 |
+| --- | --- | --- |
+| `kind` | `chat` / `vision-chat` / `image-gen` / `video-gen` / `asr` / `tts` / `audio-chat` / `embedding` / `any-to-any` / `other` | HF `pipeline_tag` → `tags` 交集 → 名称正则 → 默认 |
+| `arch` | `transformer` / `moe` / `mamba` / `hybrid-mamba` / `rwkv` / `linear-attention`，可多值 | 仓库名 + 文件名正则 |
+| `openness` | `fully-open` / `open-weights` / `unknown` | `config/taxonomy.json` 组织白名单 |
 
 `models[]`：`repo_id`、`downloads`、`likes`、`last_modified`、`sha`（仓库 commit）、`files[]`。
 
@@ -124,8 +135,10 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 
 ## 家族与量化规则
 
-- 家族规则：`config/family_patterns.json`。`patterns` 是正则（大小写不敏感），数组顺序即优先级；先匹配 `repo_id`，再匹配文件名；都不中归 `default_family`。
-  默认覆盖：DeepSeek、Qwen、Llama、Mistral、Gemma、Phi，以及 GLM/Yi/InternLM/MiniCPM/Hunyuan/Kimi/MiniMax/Command/GPT-OSS/Seed-OSS/Falcon/OLMo/StableLM/Granite/Nemotron/EXAONE/SmolLM/Baichuan。
+- 家族规则：`config/family_patterns.json`，31 条。`patterns` 是正则（大小写不敏感），数组顺序即优先级；先匹配 `repo_id`，再匹配文件名；都不中归 `default_family`。
+  覆盖：DeepSeek、Qwen、Llama、Mistral、Gemma、Phi、GLM、Yi、InternLM、MiniCPM、Hunyuan、Kimi、MiniMax、Command、GPT-OSS、Seed-OSS、Falcon、OLMo、StableLM、Granite、Nemotron、EXAONE、SmolLM、Baichuan、Mamba、RWKV、Jamba、DBRX、Pythia、BLOOM、StarCoder。
+- 类型/架构/开源度规则：`config/taxonomy.json`。`kinds` 按能力归类（优先用 HF `pipeline_tag`，其次 `tags`，最后名称兜底）；`architectures` 识别非 Transformer 架构（Mamba / 混合 Mamba / RWKV / MoE / 线性注意力，可叠加）；`openness` 是组织白名单，`fully-open` 指代码+权重+训练数据+脚本全公开（OLMo/OLMoE、Pythia、Amber/K2/Crystal、BLOOM、StarCoder2、RWKV），`open-weights` 指仅权重开放（Llama、Qwen、DeepSeek、Gemma、Mistral、GLM、MiniCPM、InternLM、Yi、Baichuan、Hunyuan、MiniMax、Kimi、Phi、DBRX、Nemotron、Granite、GPT-OSS、Seed-OSS、EXAONE、SmolLM、StableLM、Falcon、Command），其余为 `unknown`。
+  注意：`openness` 无法从 HF 元数据推断，靠人工维护，新模型需要手动加规则。
 - 量化规则：`scripts/quant.py`，从具体到宽泛（`IQ2_XXS` → `Q4_K_M` → `Q4_0` → `BF16/F16/F32` → `MXFP4/TQ1_0/AWQ/GPTQ`），带负向前瞻避免 `Q4_0` 吃掉 `Q4_0_4_4`；解析不出返回 `UNKNOWN`，不抛异常。
 - `config/modelscope_watchlist.json` 为预留的 ModelScope 补充源清单，当前未启用（脚本不读）。
 
@@ -152,8 +165,9 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 3. `MAX_PAGES` 只覆盖头部热门前 500 个仓库（默认 10*50），长尾不在本仓库解决。
 4. catalog 体积随仓库数线性增长（每个 gguf 文件一条），未来可考虑拆成 `index.json + families/<name>.json` 分片。
 5. 家族/量化归类是启发式：文件名不规范的仓库会落到 `其他/未归类` 或 `UNKNOWN`。
-6. `kind: other`（config.json、tokenizer 等）默认不收，避免 catalog 膨胀。
-7. Release tag 按 UTC 日期：同一天多次手动刷新会覆盖当天资产（`--clobber`），跨天的 Release 不会删除。
-8. main 不存 catalog，分发只走 Release asset；jsDelivr 兑底通道已移除。7 天闸门的基准取最近一次 `catalog-*` Release 资产内容里的 `generated_at`（Range 读头部 4KB），不是 asset 的 `updatedAt`——后者是上传时间，手动覆盖/恢复资产时会失真。
-9. `INCLUDE_RAW_ONLY=1` 时 catalog 会包含纯原始权重仓库（`kind=raw`，无 gguf 文件），工具箱前端必须提示“需先 convert_hf_to_gguf.py 转换”。
-10. 若 60 天内没有任何成功 catalog 提交，GitHub 会暂停 schedule；正常每周更新不会触发，若长期停更需要手动 dispatch 一次恢复。
+6. 三重标签均为启发式：`kind` 依赖 HF `pipeline_tag`，作者未填时退到 `tags` 或名称正则，仍可能落到 `other`；`arch` 靠仓库名/文件名正则；`openness` 靠组织白名单，新模型需手动维护。
+7. `kind: other`（config.json、tokenizer 等）默认不收，避免 catalog 膨胀。
+8. Release tag 按 UTC 日期：同一天多次手动刷新会覆盖当天资产（`--clobber`），跨天的 Release 不会删除。
+9. main 不存 catalog，分发只走 Release asset；jsDelivr 兑底通道已移除。7 天闸门的基准取最近一次 `catalog-*` Release 资产内容里的 `generated_at`（Range 读头部 4KB），不是 asset 的 `updatedAt`——后者是上传时间，手动覆盖/恢复资产时会失真。
+10. `INCLUDE_RAW_ONLY=1` 时 catalog 会包含纯原始权重仓库（`kind=raw`，无 gguf 文件），工具箱前端必须提示“需先 convert_hf_to_gguf.py 转换”。
+11. 若 60 天内没有任何成功 catalog 提交，GitHub 会暂停 schedule；正常每周更新不会触发，若长期停更需要手动 dispatch 一次恢复。

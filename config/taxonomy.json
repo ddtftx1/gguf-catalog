@@ -1,0 +1,461 @@
+{
+  "schema": 1,
+  "_comment": [
+    "模型类型/架构/开源属性三重分类规则。全部数据驱动，代码内不硬编码模型名。",
+    "kind: 按能力归类（对话/识图/生图/语音/视频/向量/其他），来源优先级 pipeline_tag > tags > 文件名兜底。",
+    "arch: 推理架构（transformer / mamba / hybrid-mamba / rwkv / moe / linear-attention），可多值叠加。",
+    "openness: 开源透明度标签，无法从 HF 元数据推断，按组织/模型人工维护。",
+    "所有 patterns 均为正则，大小写不敏感。数组顺序即优先级。"
+  ],
+  "default_kind": "other",
+  "default_arch": "transformer",
+  "default_arch_name": "Transformer(标准)",
+  "default_openness": "unknown",
+  "kinds": [
+    {
+      "id": "vision-chat",
+      "name": "识图对话模型(VLM)",
+      "desc": "图文多模态输入，文本输出",
+      "pipeline_tags": [
+        "image-text-to-text",
+        "visual-question-answering",
+        "image-to-text"
+      ],
+      "tags": [
+        "image-text-to-text",
+        "vlm"
+      ]
+    },
+    {
+      "id": "image-gen",
+      "name": "生图模型",
+      "desc": "文/图到图像生成（扩散类）",
+      "pipeline_tags": [
+        "text-to-image",
+        "image-to-image",
+        "unconditional-image-generation"
+      ],
+      "tags": [
+        "text-to-image",
+        "diffusion",
+        "flux",
+        "stable-diffusion",
+        "stable-diffusion.cpp",
+        "diffusion-single-file"
+      ]
+    },
+    {
+      "id": "video-gen",
+      "name": "视频生成模型",
+      "desc": "文/图到视频、视频到视频",
+      "pipeline_tags": [
+        "text-to-video",
+        "image-to-video",
+        "video-to-video",
+        "image-text-to-video"
+      ],
+      "tags": [
+        "text-to-video",
+        "image-to-video",
+        "video-to-video"
+      ]
+    },
+    {
+      "id": "asr",
+      "name": "语音识别模型",
+      "desc": "语音转文本",
+      "pipeline_tags": [
+        "automatic-speech-recognition"
+      ],
+      "tags": [
+        "asr",
+        "speech-to-text",
+        "whisper",
+        "transcribe.cpp"
+      ]
+    },
+    {
+      "id": "tts",
+      "name": "语音合成模型",
+      "desc": "文本转语音",
+      "pipeline_tags": [
+        "text-to-speech",
+        "text-to-audio"
+      ],
+      "tags": [
+        "text-to-speech",
+        "tts"
+      ]
+    },
+    {
+      "id": "audio-chat",
+      "name": "音频对话模型",
+      "desc": "音频多模态输入输出",
+      "pipeline_tags": [
+        "audio-text-to-text",
+        "audio-to-audio",
+        "audio-classification"
+      ],
+      "tags": [
+        "audio-text-to-text",
+        "speech"
+      ]
+    },
+    {
+      "id": "embedding",
+      "name": "向量/检索模型",
+      "desc": "文本向量化、语义相似度、重排",
+      "pipeline_tags": [
+        "feature-extraction",
+        "sentence-similarity",
+        "text-ranking"
+      ],
+      "tags": [
+        "feature-extraction",
+        "sentence-similarity",
+        "text-embeddings-inference"
+      ]
+    },
+    {
+      "id": "any-to-any",
+      "name": "全模态模型",
+      "desc": "跨模态任意进任意出",
+      "pipeline_tags": [
+        "any-to-any"
+      ],
+      "tags": [
+        "any-to-any"
+      ]
+    },
+    {
+      "id": "chat",
+      "name": "对话模型",
+      "desc": "纯文本对话/补全，无视觉输入",
+      "pipeline_tags": [
+        "text-generation",
+        "text2text-generation",
+        "translation",
+        "text-classification",
+        "reinforcement-learning"
+      ],
+      "tags": [
+        "conversational",
+        "text-generation"
+      ]
+    },
+    {
+      "id": "other",
+      "name": "其他",
+      "desc": "未归入以上能力类，或 metadata 缺失",
+      "pipeline_tags": [],
+      "tags": []
+    }
+  ],
+  "architectures": [
+    {
+      "id": "hybrid-mamba",
+      "name": "混合Mamba-Transformer",
+      "desc": "Mamba 层与注意力层交错堆叠",
+      "patterns": [
+        "nemotron-?h",
+        "hybrid-?mamba",
+        "mamba-?transformer",
+        "zamba",
+        "jamba",
+        "bailing_hybrid",
+        "hymba",
+        "bailinghybrid"
+      ]
+    },
+    {
+      "id": "mamba",
+      "name": "Mamba(SSM)",
+      "desc": "纯状态空间模型，无注意力，线性复杂度",
+      "patterns": [
+        "(?:^|[\\s/_\\-])mamba(?:[\\s/_\\-]|$)",
+        "mamba-?[0-9]",
+        "falcon-?mamba",
+        "codestral-?mamba",
+        "mamba2"
+      ]
+    },
+    {
+      "id": "rwkv",
+      "name": "RWKV(纯RNN)",
+      "desc": "线性注意力的 RNN 式架构，无 KV cache",
+      "patterns": [
+        "(?:^|[\\s/_\\-])rwkv"
+      ]
+    },
+    {
+      "id": "linear-attention",
+      "name": "线性注意力/其他非标准",
+      "desc": "除 Mamba/RWKV 外的次二次复杂度架构",
+      "patterns": [
+        "retnet",
+        "xlstm",
+        "hgrn",
+        "linear-?attention",
+        "lightning-?attention"
+      ]
+    },
+    {
+      "id": "moe",
+      "name": "MoE混合专家",
+      "desc": "稀疏激活混合专家（可与其它架构叠加）",
+      "patterns": [
+        "(?:^|[\\s/_\\-])moe(?:[\\s/_\\-]|$)",
+        "mixture-?of-?experts",
+        "dbrx",
+        "granitemoe",
+        "deepseek-?v[23]",
+        "qwen[0-9.]*-?a[0-9]+b",
+        "-a[0-9]+b(?:[\\s/_\\-]|$)",
+        "glm_moe",
+        "lfm2moe",
+        "latent-?moe",
+        "bailingmoe"
+      ]
+    }
+  ],
+  "openness": {
+    "_comment": "完全开源=代码+权重+训练数据+训练脚本全公开，需人工维护，不从 HF 元数据推断",
+    "fully-open": [
+      {
+        "name": "OLMo / OLMoE",
+        "org": "allenai",
+        "patterns": [
+          "(?:^|[/\\s_-])olmo(?:e)?(?:[\\s_-]|$)"
+        ]
+      },
+      {
+        "name": "Pythia",
+        "org": "EleutherAI",
+        "patterns": [
+          "(?:^|[/\\s_-])pythia(?:[\\s_-]|$)"
+        ]
+      },
+      {
+        "name": "Amber",
+        "org": "LLM360",
+        "patterns": [
+          "(?:^|/)llm360/amber",
+          "(?:^|[/\\s_-])amber(?:[\\s_-]|$)"
+        ]
+      },
+      {
+        "name": "K2",
+        "org": "LLM360",
+        "patterns": [
+          "(?:^|/)llm360/k2(?:[\\s_-]|$)",
+          "(?:^|[/\\s_-])k2-(?:base|chat|instruct)"
+        ]
+      },
+      {
+        "name": "Crystal",
+        "org": "LLM360",
+        "patterns": [
+          "(?:^|/)llm360/crystal",
+          "(?:^|[/\\s_-])crystal(?:[\\s_-]|$)"
+        ]
+      },
+      {
+        "name": "BLOOM",
+        "org": "BigScience",
+        "patterns": [
+          "(?:^|/)bigscience/bloom",
+          "(?:^|[/\\s_-])bloom(?:-[0-9]|$)"
+        ]
+      },
+      {
+        "name": "StarCoder2",
+        "org": "BigCode",
+        "patterns": [
+          "(?:^|/)bigcode/starcoder",
+          "(?:^|[/\\s_-])starcoder2?(?:[\\s_-]|$)"
+        ]
+      },
+      {
+        "name": "RWKV",
+        "org": "RWKV Foundation",
+        "patterns": [
+          "(?:^|[/\\s_-])rwkv(?:[\\s_-]?[0-9v]|$)"
+        ]
+      }
+    ],
+    "open-weights": [
+      {
+        "name": "Llama",
+        "org": "Meta",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])llama(?:[\\s/_\\-\\.]?[0-9]|(?:[\\s/_\\-\\.]|$))"
+        ]
+      },
+      {
+        "name": "Qwen",
+        "org": "阿里",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])qwen(?:[\\s/_\\-\\.]?[0-9]|(?:[\\s/_\\-\\.]|$))",
+          "(?:^|[\\s/_\\-\\.])qwq(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "DeepSeek",
+        "org": "深度求索",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])deepseek(?:[\\s/_\\-\\.]|$)",
+          "(?:^|[\\s/_\\-\\.])deep-?seek(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "Gemma",
+        "org": "Google",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])gemma(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "Mistral",
+        "org": "Mistral AI",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])(?:mistral|mixtral|codestral|pixtral|devstral|ministral|magistral)(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "GLM",
+        "org": "智谱",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])(?:glm|chatglm)(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "MiniCPM",
+        "org": "面壁智能",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])minicpm(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "InternLM",
+        "org": "上海AI Lab",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])(?:internlm|internvl)(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "Yi",
+        "org": "零一万物",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])yi(?:[\\s/_\\-\\.]?[0-9]|(?:[\\s/_\\-\\.]|$))",
+          "01-ai/"
+        ]
+      },
+      {
+        "name": "Baichuan",
+        "org": "百川智能",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])baichuan(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "Hunyuan",
+        "org": "腾讯",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])hunyuan(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "MiniMax",
+        "org": "MiniMax",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])minimax(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "Kimi",
+        "org": "月之暗面",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])(?:kimi|moonshot)(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "Phi",
+        "org": "Microsoft",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])phi(?:[\\s/_\\-\\.]?[0-9]|(?:[\\s/_\\-\\.]|$))"
+        ]
+      },
+      {
+        "name": "DBRX",
+        "org": "Databricks",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])dbrx(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "Nemotron",
+        "org": "NVIDIA",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])nemotron(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "Granite",
+        "org": "IBM",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])granite(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "GPT-OSS",
+        "org": "OpenAI",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])gpt-?oss(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "Seed-OSS",
+        "org": "字节跳动",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])seed-?oss(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "EXAONE",
+        "org": "LG AI",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])exaone(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "SmolLM",
+        "org": "HuggingFace",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])smollm(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "StableLM",
+        "org": "Stability AI",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])stablelm(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "Falcon",
+        "org": "TII",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])falcon(?:[\\s/_\\-\\.]|$)"
+        ]
+      },
+      {
+        "name": "Command",
+        "org": "Cohere",
+        "patterns": [
+          "(?:^|[\\s/_\\-\\.])command-?[ar](?:[\\s/_\\-\\.]|$)",
+          "c4ai/"
+        ]
+      }
+    ]
+  }
+}
