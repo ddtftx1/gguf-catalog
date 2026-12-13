@@ -40,9 +40,8 @@ catalog.json
 
 ## 客户端消费顺序
 
-1. `https://github.com/{owner}/gguf-catalog/releases/latest/download/catalog.json`（首选）
-2. `https://cdn.jsdelivr.net/gh/{owner}/gguf-catalog@main/catalog.json`（备用）
-3. 工具箱内置静态 JSON（最终兑底）
+1. `https://github.com/{owner}/gguf-catalog/releases/latest/download/catalog.json`（唯一远端通道）
+2. 工具箱内置静态 JSON（最终兑底）
 
 客户端缓存 **7 天**，7 天内不重复拉取；拉取失败沿用旧缓存，不因一次请求失败而清空列表。
 
@@ -130,6 +129,13 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 - 量化规则：`scripts/quant.py`，从具体到宽泛（`IQ2_XXS` → `Q4_K_M` → `Q4_0` → `BF16/F16/F32` → `MXFP4/TQ1_0/AWQ/GPTQ`），带负向前瞻避免 `Q4_0` 吃掉 `Q4_0_4_4`；解析不出返回 `UNKNOWN`，不抛异常。
 - `config/modelscope_watchlist.json` 为预留的 ModelScope 补充源清单，当前未启用（脚本不读）。
 
+## 安全与权限
+
+- workflow 需要 `contents: write`（创建/覆盖 Release asset）。
+- `HF_TOKEN` 只从 Secret 注入到 `env`，不 echo、不写入代码/日志/catalog/commit。
+- 本仓库推送使用 SSH key：SSH 推送不受 OAuth token 的 `workflow` scope 限制，能力上等效于向仓库写代码。因此建议使用专用 deploy key（只授本仓库写权限）并为私钥加 passphrase，不要复用个人主 key。
+- 若以后给 main 开启分支保护，CI 已不再推 main，不会因此失败。
+
 ## GitHub Actions 说明
 
 - `concurrency.group: update-catalog` + `cancel-in-progress: false`：不并行、不互相中断。
@@ -148,3 +154,6 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 5. 家族/量化归类是启发式：文件名不规范的仓库会落到 `其他/未归类` 或 `UNKNOWN`。
 6. `kind: other`（config.json、tokenizer 等）默认不收，避免 catalog 膨胀。
 7. Release tag 按 UTC 日期：同一天多次手动刷新会覆盖当天资产（`--clobber`），跨天的 Release 不会删除。
+8. main 不存 catalog，分发只走 Release asset；jsDelivr 兑底通道已移除。7 天闸门的基准时间改从最近一次 Release 资产的 `updatedAt` 取，main 上不再需要 `catalog.json`。
+9. `INCLUDE_RAW_ONLY=1` 时 catalog 会包含纯原始权重仓库（`kind=raw`，无 gguf 文件），工具箱前端必须提示“需先 convert_hf_to_gguf.py 转换”。
+10. 若 60 天内没有任何成功 catalog 提交，GitHub 会暂停 schedule；正常每周更新不会触发，若长期停更需要手动 dispatch 一次恢复。

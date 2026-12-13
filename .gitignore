@@ -1,3 +1,6 @@
+# 抓取产物不进 main（只作为 Release asset 分发）
+catalog.json
+
 # 抓取过程中的中间文件
 catalog.json.tmp
 *.tmp

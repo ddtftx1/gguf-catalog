@@ -292,25 +292,37 @@ def build_files(items, keep_kinds):
     return files
 
 def gate_should_skip(out_path, force, refresh_days):
-    """第二道 7 天闸门：返回 (skip, reason)。不发起任何网络请求。"""
+    """第二道 7 天闸门：返回 (skip, reason)。
+
+    基准时间来源优先级：
+      1. LAST_GENERATED_AT，CI 从最近一次 Release 资产的 updatedAt 取；
+         main 分支不再存 catalog.json，这是 CI 下唯一可靠的锚点。
+      2. 本地 catalog.json 的 generated_at，用于手动运行或旧布局。
+    两道都不存在时按首次抓取处理。判定语义（7 天窗口、force 放行）不变。
+    """
     if force:
         return False, "强制刷新（workflow_dispatch / FORCE_REFRESH=1），忽略 7 天闸门"
-    path = Path(out_path)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return False, "无历史 catalog.json，首次抓取"
-    except (OSError, ValueError) as exc:
-        return False, "历史 catalog.json 不可读（%s），按首次抓取" % exc
-    generated = parse_iso(data.get("generated_at")) if isinstance(data, dict) else None
-    if generated is None:
-        return False, "历史 catalog.json 缺少 generated_at，按首次抓取"
-    age = now_utc() - generated
+
+    baseline = parse_iso(env_str("LAST_GENERATED_AT"))
+    source = "Release 资产时间"
+    if baseline is None:
+        source = "本地 catalog.json"
+        try:
+            data = json.loads(Path(out_path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return False, "无 Release 时间戳也无本地 catalog.json，首次抓取"
+        except (OSError, ValueError) as exc:
+            return False, "本地 catalog.json 不可读（%s），按首次抓取" % exc
+        baseline = parse_iso(data.get("generated_at")) if isinstance(data, dict) else None
+        if baseline is None:
+            return False, "本地 catalog.json 缺少 generated_at，按首次抓取"
+
+    age = now_utc() - baseline
     window = timedelta(days=refresh_days)
     if age < window:
         remain = str(window - age).split(".")[0]
-        return True, "未到刷新周期，跳过（上次 %s，还需 %s）" % (iso(generated), remain)
-    return False, "距离上次生成 %s，超过 %d 天阈值" % (str(age).split(".")[0], refresh_days)
+        return True, "未到刷新周期，跳过（基准 %s %s，还需 %s）" % (source, iso(baseline), remain)
+    return False, "距上次生成 %s（%s %s），超过 %d 天阈值" % (str(age).split(".")[0], source, iso(baseline), refresh_days)
 
 
 def collect_models(client, args, endpoint):

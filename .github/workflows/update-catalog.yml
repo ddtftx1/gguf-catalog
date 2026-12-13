@@ -57,27 +57,23 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: 7 天闸门检查（零网络请求）
+      - name: 7 天闸门检查（只读 Release 元数据，不抓取）
         id: gate
-        run: python3 scripts/fetch_catalog.py --check-only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
+          LAST=""
+          if [ -n "$TAG" ]; then
+            LAST=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets               --jq '[.assets[] | select(.name == "catalog.json")][0].updatedAt // ""' 2>/dev/null || true)
+          fi
+          echo "gate baseline: ${LAST:-<none>}"
+          LAST_GENERATED_AT="$LAST" python3 scripts/fetch_catalog.py --check-only
 
       - name: 抓取并生成 catalog.json
         if: steps.gate.outputs.skip == 'false'
         run: python3 scripts/fetch_catalog.py
-
-      - name: 提交到 main（jsDelivr 兑底通道）
-        if: steps.gate.outputs.skip == 'false'
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add catalog.json
-          if git diff --cached --quiet; then
-            echo "catalog.json 无变化，跳过提交"
-          else
-            git commit -m "catalog: refresh $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            git push
-          fi
 
       - name: 发布 Release 固定 URL
         if: steps.gate.outputs.skip == 'false'
