@@ -57,18 +57,26 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: 7 天闸门检查（只读 Release 元数据，不抓取）
+      - name: 7 天闸门检查（Range 读 catalog 头部，不抓上游）
         id: gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName -q '.[0].tagName' 2>/dev/null || true)
+          # P2: 只认 catalog-* 前缀的 Release，避免手建的 v1.0.0 之类干扰
+          TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName -q '[.[] | select(.tagName | startswith("catalog-"))][0].tagName // ""' 2>/dev/null || true)
           LAST=""
           if [ -n "$TAG" ]; then
-            LAST=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets               --jq '[.assets[] | select(.name == "catalog.json")][0].updatedAt // ""' 2>/dev/null || true)
+            URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/catalog.json"
+            # P1: 用内容里的 generated_at，不是上传时间；只取前 4KB
+            HEAD=$(curl -sSL --max-time 25 -r 0-4095 "$URL" 2>/dev/null || true)
+            LAST=$(printf '%s' "$HEAD" | grep -o '"generated_at"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"generated_at"[[:space:]]*:[[:space:]]*"//; s/"$//' || true)
+            if [ -z "$LAST" ]; then
+              LAST=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[] | select(.name == "catalog.json")][0].updatedAt // ""' 2>/dev/null || true)
+              echo "WARN: generated_at 取不到，回退 asset updatedAt（${LAST:-<none>}）"
+            fi
           fi
-          echo "gate baseline: ${LAST:-<none>}"
+          echo "gate baseline: ${LAST:-<none>} (tag=${TAG:-<none>})"
           LAST_GENERATED_AT="$LAST" python3 scripts/fetch_catalog.py --check-only
 
       - name: 抓取并生成 catalog.json

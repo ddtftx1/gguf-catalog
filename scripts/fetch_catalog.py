@@ -304,7 +304,7 @@ def gate_should_skip(out_path, force, refresh_days):
         return False, "强制刷新（workflow_dispatch / FORCE_REFRESH=1），忽略 7 天闸门"
 
     baseline = parse_iso(env_str("LAST_GENERATED_AT"))
-    source = "Release 资产时间"
+    source = "Release catalog generated_at"
     if baseline is None:
         source = "本地 catalog.json"
         try:

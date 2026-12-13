@@ -4,7 +4,7 @@
 
 工具箱本身不直接调用 HuggingFace API：每个终端用户都去请求 HF 会很快撞上匿名限流。
 本仓库定期从 hf-mirror 抓取元数据，生成 `catalog.json`，发布为 GitHub Release 资产，
-同时向 `main` 提交一份作为备用通道。工具箱只消费静态 JSON。
+只作为 Release 资产分发，`main` 不存 catalog。工具箱只消费静态 JSON。
 
 ## 三级结构
 
@@ -20,7 +20,7 @@ catalog.json
 | 闸门 | 位置 | 行为 |
 | --- | --- | --- |
 | 第一道 | `.github/workflows/update-catalog.yml` | cron `0 0 * * 1`，每周一 UTC 00:00 一次；不接受每日/每小时调度 |
-| 第二道 | `scripts/fetch_catalog.py` | 读现有 `catalog.json` 的 `generated_at`，不足 `REFRESH_DAYS`（7）天且非手动触发时，**不发出任何网络请求**直接 `exit 0` |
+| 第二道 | `scripts/fetch_catalog.py` | 基准时间取自最近一次 `catalog-*` Release 资产内容里的 `generated_at`（CI 用 HTTP Range 只读前 4KB），不足 `REFRESH_DAYS`（7）天且非手动触发时**不抓取上游**，直接 `exit 0`；本地手动跑则回退读本地 `catalog.json` |
 
 即使 cron 漂移、被误触发、或有人手动跑，也不会在 7 天内重复索引。
 手动触发（`workflow_dispatch`）默认 `force=1`，可强制刷新；`force=0` 时仍走闸门。
@@ -47,7 +47,7 @@ catalog.json
 
 ## 失败保留策略
 
-- 生成失败 → 脚本非零退出 → workflow 后续步骤（提交 main / 发布 Release）不执行。
+- 生成失败 → 脚本非零退出 → workflow 后续步骤（发布 Release）不执行。
 - 永远不会落下空 catalog：`families: []`、无模型、`gguf` 文件数为 0 时脚本直接报错退出，不写文件。
 - 写入是原子的：先写 `catalog.json.tmp` 再 `os.replace`，中途崩溃不会损坏旧文件。
 - 失败原因只进 workflow 日志与 job summary，不写入 catalog。
@@ -140,7 +140,7 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 
 - `concurrency.group: update-catalog` + `cancel-in-progress: false`：不并行、不互相中断。
 - 下载/提交/发布三个步骤都用 `if: steps.gate.outputs.skip == 'false'`（fail-closed）：gate 步骤自身失败时 `skip` 是空字符串，不会被当成 true 而误放行。
-- `permissions: contents: write`：需要推 `main` 与建 Release。
+- `permissions: contents: write`：仅用于创建/更新 Release 资产，CI 已不再推 `main`。
 - `timeout-minutes: 30`：10 页 * 50 仓库 * 1s ≈ 500s，留足余量。
 - `HF_TOKEN` 只通过 `env` 传给脚本，不 echo。
 - 定时任务在仓库 60 天无提交时会被 GitHub 自动暂停，届时手动跑一次或改一下文件即可恢复。
@@ -154,6 +154,6 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 5. 家族/量化归类是启发式：文件名不规范的仓库会落到 `其他/未归类` 或 `UNKNOWN`。
 6. `kind: other`（config.json、tokenizer 等）默认不收，避免 catalog 膨胀。
 7. Release tag 按 UTC 日期：同一天多次手动刷新会覆盖当天资产（`--clobber`），跨天的 Release 不会删除。
-8. main 不存 catalog，分发只走 Release asset；jsDelivr 兑底通道已移除。7 天闸门的基准时间改从最近一次 Release 资产的 `updatedAt` 取，main 上不再需要 `catalog.json`。
+8. main 不存 catalog，分发只走 Release asset；jsDelivr 兑底通道已移除。7 天闸门的基准取最近一次 `catalog-*` Release 资产内容里的 `generated_at`（Range 读头部 4KB），不是 asset 的 `updatedAt`——后者是上传时间，手动覆盖/恢复资产时会失真。
 9. `INCLUDE_RAW_ONLY=1` 时 catalog 会包含纯原始权重仓库（`kind=raw`，无 gguf 文件），工具箱前端必须提示“需先 convert_hf_to_gguf.py 转换”。
 10. 若 60 天内没有任何成功 catalog 提交，GitHub 会暂停 schedule；正常每周更新不会触发，若长期停更需要手动 dispatch 一次恢复。
