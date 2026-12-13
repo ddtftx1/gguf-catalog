@@ -57,6 +57,7 @@ STOP_COMPLETED = "completed"
 STOP_MAX_DURATION = "max_duration"
 STOP_MAX_REQUESTS = "max_requests"
 STOP_RATE_LIMITED = "rate_limited"
+STOP_MAX_PAGES = "max_pages"
 
 BASE_PARAMS = [
     ("filter", "gguf"),
@@ -859,6 +860,9 @@ def main(argv=None):
         log("合并基线含 %d 个模型" % len(prev_map))
 
     stopped_reason = STOP_COMPLETED
+    # 列表是否真的扫到末尾。False 表示还有下一页没走，本轮一定不完整。
+    # 这是 truncated 判定的组成部分：pending 清空 ≠ 全量扫完。
+    list_exhausted = True
     resumed_from = state.list_cursor or ""
     pages = 0
     models = []
@@ -868,8 +872,10 @@ def main(argv=None):
     try:
         if state.pending:
             log("cursor_state 已有 %d 个待处理仓库，跳过列表分页直接进入抓取" % len(state.pending))
+            list_exhausted = state.list_cursor is None
         else:
             raw_models, pages, resumed_from, exhausted = collect_models(client, args, endpoint, state)
+            list_exhausted = exhausted
             log("列表共发现 %d 个新仓库（本轮 %d 页，已扫到末尾=%s）" % (len(raw_models), pages, exhausted))
             state.add_pending(list(raw_models.values()))
             state.save()
@@ -914,7 +920,17 @@ def main(argv=None):
         if rid:
             merged[rid] = model
 
-    truncated = (stopped_reason != STOP_COMPLETED) or bool(state.pending)
+    # 不完整的三种情形，任一成立都算 truncated：
+    #   1) 预算中断（max_duration / max_requests）
+    #   2) 还有 pending 没抓完
+    #   3) 列表没扫到末尾：MAX_PAGES 封顶导致后面还有仓库没被发现
+    # 第 3 条是最容易漏的：pending 清空、无预算中断，但列表只走了前 N 页。
+    # 若把它算成 completed，会 reset 断点，下轮永远从头部重扫，长尾永远进不来。
+    truncated = ((stopped_reason != STOP_COMPLETED)
+                 or bool(state.pending)
+                 or not list_exhausted)
+    if not list_exhausted and stopped_reason == STOP_COMPLETED:
+        stopped_reason = STOP_MAX_PAGES
 
     if not merged:
         # 本轮一个模型都没拿到（典型：首次跑就撞上短预算）。

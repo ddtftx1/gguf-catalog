@@ -72,13 +72,17 @@ catalog.json
 | --- | --- |
 | `mode` | `anonymous`（无 token，默认）或 `token`（配了 Secret） |
 | `truncated` | **true 表示本轮不完整**，还有仓库没抓完，下轮会继续 |
-| `stopped_reason` | `completed` / `max_duration` / `max_requests` / `rate_limited` |
+| `stopped_reason` | `completed` / `max_duration` / `max_requests` / `max_pages` / `rate_limited` |
 | `duration_sec` | 本轮实际耗时（秒，整数） |
 | `requests_used` | 本轮实际发出的请求数 |
 | `resume_from` | 本轮起始的列表 cursor（空串 = 从列表头部开始） |
 
 **`generated_at` 是「本文件何时生成」，不是「全量何时扫完」。** 当 `truncated=true` 时，
 它只代表这一批的时间戳。消费端不要用它判断「数据是否已完整」。
+
+`stopped_reason=max_pages` 是容易被误判的一种：`MAX_PAGES` 把列表分页封顶了，
+但每页都正常抓完、`pending` 也清空了，看起来“跑完了”。实际上列表后面还有仓库没被发现，
+所以仍标 `truncated=true`，断点保留，下轮从上次的 cursor 继续。
 
 ### 客户端应如何对待 truncated
 

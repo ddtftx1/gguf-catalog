@@ -479,6 +479,7 @@ MAX_PAGES=40 PAGE_SIZE=50 python3 scripts/fetch_catalog.py --out catalog-long.js
 | `truncated: false` 且 `stopped_reason: completed` | 本轮扫到了列表末尾，没有剩余待处理仓库 | 正常使用 |
 | `truncated: true` + `stopped_reason: max_duration` | 时间用完了，还有仓库没抓 | 再 dispatch 一轮，会自动续跑 |
 | `truncated: true` + `stopped_reason: max_requests` | 请求数到上限了 | 再 dispatch 一轮，或调大 `max_requests` |
+| `truncated: true` + `stopped_reason: max_pages` | `MAX_PAGES` 把列表分页封顶了 | 再 dispatch 一轮（会续跑），或调大 `max_pages` |
 | 没有 `discovery` 字段 | 旧版 catalog（本机制上线前生成的） | 等下一轮或手动 dispatch 一次 |
 
 ### `discovery` 字段完整语义
@@ -497,8 +498,10 @@ MAX_PAGES=40 PAGE_SIZE=50 python3 scripts/fetch_catalog.py --out catalog-long.js
 - **`mode`**：`anonymous` = 未发送 `Authorization` 头；`token` = 配了 `HF_TOKEN`。
   两者都合法，区别只是限流门槛。本仓库默认 `anonymous`。
 - **`truncated`**：唯一的「是否完整」判据。`true` 就表示还有东西没抓。
-- **`stopped_reason`**：四个值。`completed` 是唯一表示「跑完了」的。
-  其余三个（`max_duration` / `max_requests` / `rate_limited`）都意味着下轮继续。
+- **`stopped_reason`**：五个值。`completed` 是唯一表示「跑完了」的。
+  其余四个（`max_duration` / `max_requests` / `max_pages` / `rate_limited`）都意味着下轮继续。
+  **`max_pages` 特别容易误判**：每页都抓完了、`pending` 也空了，看起来完整，
+  但 `MAX_PAGES` 把列表封顶了，后面还有仓库没被发现。这时 `truncated` 仍是 `true`。
 - **`duration_sec`**：整数秒。用于判断预算是否合理（若每轮都卡在 14400，说明需要更多轮次或更大预算）。
 - **`requests_used`**：实际发出数，包含重试。可用来反推匿名配额消耗。
 - **`resume_from`**：本轮起始的列表 cursor。空串表示从头部开始。
