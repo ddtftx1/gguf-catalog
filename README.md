@@ -6,6 +6,9 @@
 本仓库定期从 hf-mirror 抓取元数据，生成 `catalog.json`，发布为 GitHub Release 资产，
 只作为 Release 资产分发，`main` 不存 catalog。工具箱只消费静态 JSON。
 
+> **要动手用**：看 [USAGE.md](USAGE.md) —— 取数据、筛模型、三重分类怎么用、缓存策略、
+> 改规则、跑 CI、排查表、FAQ。本文件（README）是参考手册，USAGE.md 是操作指南。
+
 ## 三级结构
 
 ```
