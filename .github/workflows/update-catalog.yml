@@ -1,0 +1,90 @@
+name: update-catalog
+
+on:
+  schedule:
+    # 每周一 00:00 UTC，一周一次。不要改成每日/每小时。
+    - cron: "0 0 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "强制刷新（忽略 7 天闸门），0=不强制"
+        required: false
+        default: "1"
+        type: string
+
+concurrency:
+  group: update-catalog
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      HF_ENDPOINT: https://hf-mirror.com
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      PAGE_SIZE: "50"
+      MAX_PAGES: "10"
+      MAX_MODELS: "2000"
+      RATE_INTERVAL: "1.0"
+      MAX_RETRIES: "3"
+      REFRESH_DAYS: "7"
+      KEEP_KINDS: "gguf,raw"
+      FORCE_REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.force != '0' && '1' || '0' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 7 天闸门检查（零网络请求）
+        id: gate
+        run: python3 scripts/fetch_catalog.py --check-only
+
+      - name: 抓取并生成 catalog.json
+        if: steps.gate.outputs.skip == 'false'
+        run: python3 scripts/fetch_catalog.py
+
+      - name: 提交到 main（jsDelivr 兑底通道）
+        if: steps.gate.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add catalog.json
+          if git diff --cached --quiet; then
+            echo "catalog.json 无变化，跳过提交"
+          else
+            git commit -m "catalog: refresh $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            git push
+          fi
+
+      - name: 发布 Release 固定 URL
+        if: steps.gate.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="catalog-$(date -u +%Y%m%d)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，仅覆盖资产"
+          else
+            gh release create "$TAG" --title "GGUF catalog $TAG" \
+              --notes "自动生成的 GGUF 索引快照（$(date -u +%Y-%m-%dT%H:%M:%SZ)）"
+          fi
+          gh release upload "$TAG" catalog.json --clobber
+
+      - name: 失败汇总
+        if: failure()
+        run: |
+          echo "## 抓取失败" >> "$GITHUB_STEP_SUMMARY"
+          echo "未覆盖已有 catalog.json / Release，上一版仍然有效。详见上方日志。" >> "$GITHUB_STEP_SUMMARY"

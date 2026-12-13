@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "default_family": "其他/未归类",
+  "_comment": "patterns 为正则字符串（大小写不敏感）。数组顺序即优先级；repo_id 与文件名共用同一套规则。",
+  "families": [
+    { "name": "DeepSeek", "patterns": ["deepseek", "deep-?seek"] },
+    { "name": "Qwen", "patterns": ["qwen", "qwq", "千问"] },
+    { "name": "Llama", "patterns": ["llama", "llama-?3(?:\\.\\d)?", "llama-?4"] },
+    { "name": "Mistral", "patterns": ["mistral", "mixtral", "magistral", "devstral", "codestral", "pixtral", "ministral"] },
+    { "name": "Gemma", "patterns": ["gemma"] },
+    { "name": "Phi", "patterns": ["(?:^|[\\s/_\\-])phi(?:[-_.]?\\d)?(?:$|[\\s/_\\-])"] },
+    { "name": "GLM", "patterns": ["chatglm", "(?:^|[\\s/_\\-])glm"] },
+    { "name": "Yi", "patterns": ["(?:^|[\\s/_\\-])yi(?:[-_.]?\\d|[-_][a-z])", "01-ai"] },
+    { "name": "InternLM", "patterns": ["internlm", "internvl"] },
+    { "name": "MiniCPM", "patterns": ["minicpm"] },
+    { "name": "Hunyuan", "patterns": ["hunyuan"] },
+    { "name": "Kimi", "patterns": ["kimi", "moonshot"] },
+    { "name": "MiniMax", "patterns": ["minimax"] },
+    { "name": "Command", "patterns": ["command-?[ar]", "c4ai"] },
+    { "name": "GPT-OSS", "patterns": ["gpt-?oss"] },
+    { "name": "Seed-OSS", "patterns": ["seed-?oss"] },
+    { "name": "Falcon", "patterns": ["falcon"] },
+    { "name": "OLMo", "patterns": ["olmo"] },
+    { "name": "StableLM", "patterns": ["stablelm", "stable-code"] },
+    { "name": "Granite", "patterns": ["granite"] },
+    { "name": "Nemotron", "patterns": ["nemotron"] },
+    { "name": "EXAONE", "patterns": ["exaone"] },
+    { "name": "SmolLM", "patterns": ["smollm"] },
+    { "name": "Baichuan", "patterns": ["baichuan"] }
+  ]
+}

@@ -1,0 +1,13 @@
+# 抓取过程中的中间文件
+catalog.json.tmp
+*.tmp
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store

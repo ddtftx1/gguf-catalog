@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "enabled": false,
+  "note": "预留：ModelScope 补充源清单。fetch_catalog.py 当前不读取本文件。",
+  "models": []
+}
