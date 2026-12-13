@@ -43,6 +43,7 @@ jobs:
       MAX_RETRIES: "3"
       REFRESH_DAYS: "7"
       KEEP_KINDS: "gguf,raw"
+      INCLUDE_RAW_ONLY: "0"
       FORCE_REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.force != '0' && '1' || '0' }}
     steps:
       - name: Checkout
