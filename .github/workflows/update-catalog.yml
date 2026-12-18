@@ -22,7 +22,7 @@ on:
         default: ""
         type: string
       max_duration_sec:
-        description: "每块时间预算秒数（留空=14400 即 4 小时）。4 块合计约 16 小时"
+        description: "每块时间预算秒数（留空=14400 即 4 小时）。16 块合计约 64 小时"
         required: false
         default: ""
         type: string
@@ -41,10 +41,14 @@ permissions:
 
 # 为什么拆成多个 job：
 #   GitHub 对单个 job 的硬上限是 6 小时（timeout-minutes 最大 360），
-#   但整个 workflow run 最长 35 天。全量 4 万仓库按 1 请求/秒约需 11 小时，
-#   单 job 装不下，所以切成 4 块串行：每块跑 4 小时，块间用 artifact 传
-#   catalog.json 与 cursor_state.json，最后统一发布一次 Release。
+#   但整个 workflow run 最长 35 天。HF 上含 GGUF 的仓库实测 221,735 个
+#   （2026-12-18 hf-mirror 实测；2026-11-26 Malspark 全库扫描为 226,310），
+#   按 1 请求/秒约需 60 小时以上。单 job 装不下，所以切成 16 块串行：
+#   每块跑 4 小时，块间用 artifact 传 catalog.json 与 cursor_state.json，
+#   最后统一发布一次 Release。
 #   任何一块跑完发现列表已扫到末尾（truncated=false），后续块自动跳过。
+#   按现状（done 53,988 + pending 25,937 + 未发现 141,810）推演，
+#   13 块可跑到 completed，16 块留 3 块作空转余量。
 
 env:
   HF_ENDPOINT: https://hf-mirror.com
@@ -144,7 +148,7 @@ jobs:
           retention-days: 7
 
   # ------------------------------------------------------------------
-  # chunk1..4：串行分块抓取，每块 4 小时，块间用 artifact 传状态
+  # chunk1..16：串行分块抓取，每块 4 小时，块间用 artifact 传状态
   # ------------------------------------------------------------------
   chunk1:
     needs: prepare
@@ -240,11 +244,167 @@ jobs:
       pending_left: ${{ steps.fetch.outputs.pending_left }}
     steps: *chunk_steps
 
+  chunk5:
+    needs: chunk4
+    if: needs.chunk4.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk6:
+    needs: chunk5
+    if: needs.chunk5.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk7:
+    needs: chunk6
+    if: needs.chunk6.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk8:
+    needs: chunk7
+    if: needs.chunk7.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk9:
+    needs: chunk8
+    if: needs.chunk8.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk10:
+    needs: chunk9
+    if: needs.chunk9.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk11:
+    needs: chunk10
+    if: needs.chunk10.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk12:
+    needs: chunk11
+    if: needs.chunk11.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk13:
+    needs: chunk12
+    if: needs.chunk12.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk14:
+    needs: chunk13
+    if: needs.chunk13.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk15:
+    needs: chunk14
+    if: needs.chunk14.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
+  chunk16:
+    needs: chunk15
+    if: needs.chunk15.outputs.truncated == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    outputs:
+      truncated: ${{ steps.fetch.outputs.truncated }}
+      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
+      requests_used: ${{ steps.fetch.outputs.requests_used }}
+      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
+      pending_left: ${{ steps.fetch.outputs.pending_left }}
+    steps: *chunk_steps
+
   # ------------------------------------------------------------------
-  # publish：四块全部结束后统一发布一次
+  # publish：所有块结束后统一发布一次
   # ------------------------------------------------------------------
   publish:
-    needs: [prepare, chunk1, chunk2, chunk3, chunk4]
+    needs: [prepare, chunk1, chunk2, chunk3, chunk4, chunk5, chunk6, chunk7, chunk8, chunk9, chunk10, chunk11, chunk12, chunk13, chunk14, chunk15, chunk16]
     if: always() && needs.prepare.outputs.skip == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -273,7 +433,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -s "$STATE_DIR/catalog.json" ]; then
-            echo "无 catalog 产出（四块均未成功抓取），保留已有资产不动"
+            echo "无 catalog 产出（各块均未成功抓取），保留已有资产不动"
             exit 0
           fi
           TAG="catalog-$(date -u +%Y%m%d)"
@@ -308,6 +468,18 @@ jobs:
             echo "| chunk2 | ${{ needs.chunk2.outputs.requests_used }} | ${{ needs.chunk2.outputs.stopped_reason }} | ${{ needs.chunk2.outputs.truncated }} | ${{ needs.chunk2.outputs.duration_sec }} | ${{ needs.chunk2.outputs.pending_left }} |"
             echo "| chunk3 | ${{ needs.chunk3.outputs.requests_used }} | ${{ needs.chunk3.outputs.stopped_reason }} | ${{ needs.chunk3.outputs.truncated }} | ${{ needs.chunk3.outputs.duration_sec }} | ${{ needs.chunk3.outputs.pending_left }} |"
             echo "| chunk4 | ${{ needs.chunk4.outputs.requests_used }} | ${{ needs.chunk4.outputs.stopped_reason }} | ${{ needs.chunk4.outputs.truncated }} | ${{ needs.chunk4.outputs.duration_sec }} | ${{ needs.chunk4.outputs.pending_left }} |"
+            echo "| chunk5 | ${{ needs.chunk5.outputs.requests_used }} | ${{ needs.chunk5.outputs.stopped_reason }} | ${{ needs.chunk5.outputs.truncated }} | ${{ needs.chunk5.outputs.duration_sec }} | ${{ needs.chunk5.outputs.pending_left }} |"
+            echo "| chunk6 | ${{ needs.chunk6.outputs.requests_used }} | ${{ needs.chunk6.outputs.stopped_reason }} | ${{ needs.chunk6.outputs.truncated }} | ${{ needs.chunk6.outputs.duration_sec }} | ${{ needs.chunk6.outputs.pending_left }} |"
+            echo "| chunk7 | ${{ needs.chunk7.outputs.requests_used }} | ${{ needs.chunk7.outputs.stopped_reason }} | ${{ needs.chunk7.outputs.truncated }} | ${{ needs.chunk7.outputs.duration_sec }} | ${{ needs.chunk7.outputs.pending_left }} |"
+            echo "| chunk8 | ${{ needs.chunk8.outputs.requests_used }} | ${{ needs.chunk8.outputs.stopped_reason }} | ${{ needs.chunk8.outputs.truncated }} | ${{ needs.chunk8.outputs.duration_sec }} | ${{ needs.chunk8.outputs.pending_left }} |"
+            echo "| chunk9 | ${{ needs.chunk9.outputs.requests_used }} | ${{ needs.chunk9.outputs.stopped_reason }} | ${{ needs.chunk9.outputs.truncated }} | ${{ needs.chunk9.outputs.duration_sec }} | ${{ needs.chunk9.outputs.pending_left }} |"
+            echo "| chunk10 | ${{ needs.chunk10.outputs.requests_used }} | ${{ needs.chunk10.outputs.stopped_reason }} | ${{ needs.chunk10.outputs.truncated }} | ${{ needs.chunk10.outputs.duration_sec }} | ${{ needs.chunk10.outputs.pending_left }} |"
+            echo "| chunk11 | ${{ needs.chunk11.outputs.requests_used }} | ${{ needs.chunk11.outputs.stopped_reason }} | ${{ needs.chunk11.outputs.truncated }} | ${{ needs.chunk11.outputs.duration_sec }} | ${{ needs.chunk11.outputs.pending_left }} |"
+            echo "| chunk12 | ${{ needs.chunk12.outputs.requests_used }} | ${{ needs.chunk12.outputs.stopped_reason }} | ${{ needs.chunk12.outputs.truncated }} | ${{ needs.chunk12.outputs.duration_sec }} | ${{ needs.chunk12.outputs.pending_left }} |"
+            echo "| chunk13 | ${{ needs.chunk13.outputs.requests_used }} | ${{ needs.chunk13.outputs.stopped_reason }} | ${{ needs.chunk13.outputs.truncated }} | ${{ needs.chunk13.outputs.duration_sec }} | ${{ needs.chunk13.outputs.pending_left }} |"
+            echo "| chunk14 | ${{ needs.chunk14.outputs.requests_used }} | ${{ needs.chunk14.outputs.stopped_reason }} | ${{ needs.chunk14.outputs.truncated }} | ${{ needs.chunk14.outputs.duration_sec }} | ${{ needs.chunk14.outputs.pending_left }} |"
+            echo "| chunk15 | ${{ needs.chunk15.outputs.requests_used }} | ${{ needs.chunk15.outputs.stopped_reason }} | ${{ needs.chunk15.outputs.truncated }} | ${{ needs.chunk15.outputs.duration_sec }} | ${{ needs.chunk15.outputs.pending_left }} |"
+            echo "| chunk16 | ${{ needs.chunk16.outputs.requests_used }} | ${{ needs.chunk16.outputs.stopped_reason }} | ${{ needs.chunk16.outputs.truncated }} | ${{ needs.chunk16.outputs.duration_sec }} | ${{ needs.chunk16.outputs.pending_left }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 失败汇总

@@ -96,24 +96,28 @@ if catalog.get("discovery", {}).get("truncated"):
 缓存策略不受影响：仍是 **7 天缓存 + 拉取失败沿用旧缓存**。
 `truncated` 不改变缓存时长 —— 若因 `truncated=true` 就缩短缓存，会给 GitHub 带来无意义的重复拉取。
 
-### 单 job 6 小时装不下全量，所以拆成 4 块串行
+### 单 job 6 小时装不下全量，所以拆成 16 块串行
 
-HF 上 `filter=gguf` 的仓库实测超过 **40000** 个。全量抓完约需 40000+ 次请求，
-按 1 请求/秒算就是 11 小时以上 —— 而 GitHub 对**单个 job** 的硬上限是 6 小时
+HF 上 `filter=gguf` 的仓库实测 **221,735** 个（2026-12-18 用 hf-mirror 把 `list_cursor` 翻到末尾、去重后得到；
+2026-11-26 Malspark 对 HF 全部 3,273,389 个公开仓库的全库扫描给出 226,310 个，两数相差 2%。
+未处理约 16.8 万个仓库，按 1 请求/秒算要 46 小时以上 —— 而 GitHub 对**单个 job** 的硬上限是 6 小时
 （`timeout-minutes` 最大 360）。整个 workflow run 最长 35 天，但那是跨 job 的墙钟时间，
 不能让单个 job 超过 6 小时。
 
-因此 workflow 拆成 6 个 job：
+因此 workflow 拆成 18 个 job（prepare + 16 块 chunk + publish）：
 
 ```
 prepare（闸门 + 拉基线，~1 分钟）
-   └─> chunk1（4 小时）  ──> chunk2（4 小时）  ──> chunk3（4 小时）  ──> chunk4（4 小时）
-                                                                        └─> publish（发布）
+   └─> chunk1（4 小时） ──> chunk2 ──> … ──> chunk16（4 小时）
+                                                   └─> publish（发布）
 ```
 
 - 块间用 `actions/upload-artifact` / `download-artifact` 传 `ci_state/`（含 catalog 与断点）。
 - 任一 block 跑完发现 `truncated=false`（列表扫到末尾且 pending 清空），后续块自动跳过。
-- 四块合计约 **16 小时**理论预算，足够覆盖 4 万个仓库还有余量。
+- 16 块合计约 **64 小时**理论预算。单块 4 小时 = 14,400 请求；`pending` 为空时才翻列表
+  （最多 400 页 = 4 万仓库），每个 chunk 只做一件事：要么翻列表，要么消费 pending，所以 4 万新仓库要 3 块才吃得完。
+- 按现状推演（done 53,988 / pending 25,937 / 未发现 141,810）：第 1–2 块清存量 pending，第 3–13 块逐轮翻列表 + 消费，
+  第 13 块走到 completed（truncated=false），后面的块自动跳过。多出的 3 块就是余量。
 - 发布只在最后做一次，避免中间态资产被覆盖。
 
 本地复现这个串行行为（桩 1200 仓库、每块 200 请求上限）实测：
