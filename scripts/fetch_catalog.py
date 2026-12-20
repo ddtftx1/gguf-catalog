@@ -44,6 +44,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import families as families_mod  # noqa: E402
 import quant as quant_mod  # noqa: E402
 import taxonomy as taxonomy_mod  # noqa: E402
+import dependencies as dependencies_mod  # noqa: E402
 
 SCHEMA_VERSION = 1
 DEFAULT_ENDPOINT = "https://hf-mirror.com"
@@ -642,6 +643,7 @@ def build_models(client, endpoint, raw_models, keep_kinds, state, include_raw_on
     预算耗尽时抛 BudgetStop，已完成的部分已经累在 models 里。
     """
     # 关键：结果写进调用方传入的列表而不是局部变量。
+    dep_rules = dependencies_mod.get_rules()
     # 预算耗尽时 BudgetStop 会抛出，若用局部变量，已抓到的模型随栈销毁而丢失。
     models = models_out if models_out is not None else []
     skipped = skipped_out if skipped_out is not None else []
@@ -677,6 +679,7 @@ def build_models(client, endpoint, raw_models, keep_kinds, state, include_raw_on
         model["files"] = files
         if tax is not None:
             model.update(tax.describe(model))
+        dep_rules.annotate_model(model, model.get("kind") or "other")
         models.append(model)
         if index % 20 == 0:
             log("进度 已处理 %d（待处理队列 %d），本批收录 %d" % (index, total, len(models)))
@@ -920,6 +923,12 @@ def main(argv=None):
         if rid:
             merged[rid] = model
 
+    # 基线里的旧模型可能没有 role/deps 字段，补齐后再建索引
+    dep_rules = dependencies_mod.get_rules()
+    for m in merged.values():
+        if isinstance(m, dict) and "deps" not in m:
+            dep_rules.annotate_model(m, m.get("kind") or "other")
+
     # 不完整的三种情形，任一成立都算 truncated：
     #   1) 预算中断（max_duration / max_requests）
     #   2) 还有 pending 没抓完
@@ -976,6 +985,7 @@ def main(argv=None):
 
     tax = taxonomy_mod.get_taxonomy()
     taxonomy_index = build_taxonomy_index(all_models, tax)
+    dependency_index = dependencies_mod.build_dependency_index(all_models, dep_rules)
     elapsed_sec = int(time.time() - started)
     catalog = {
         "schema": SCHEMA_VERSION,
@@ -1001,8 +1011,11 @@ def main(argv=None):
             "kinds": len(taxonomy_index["kinds"]),
             "architectures": len(taxonomy_index["architectures"]),
             "openness": len(taxonomy_index["openness"]),
+            "dependency_roles": len(dependency_index["roles"]),
+            "deps_incomplete": sum(v.get("incomplete", 0) for v in dependency_index["kinds"].values()),
         },
         "taxonomy_index": taxonomy_index,
+        "dependency_index": dependency_index,
         "families": families,
     }
 

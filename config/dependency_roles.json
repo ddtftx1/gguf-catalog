@@ -1,0 +1,125 @@
+{
+  "schema": 1,
+  "_comment": [
+    "文件角色（role）与模型依赖槽位（slot）规则。全部数据驱动，代码内不硬编码模型名。",
+    "role 按文件名正则匹配，优先级从上到下，先命中先定。没有命中者为 main（image-gen / video-gen 的 main 记为 denoiser）。",
+    "required_by_kind 表示该类型模型除了自身主权重外，运行还需要哪些槽位；仓库内找不到则记入 deps.missing。",
+    "只列真正必须的槽位：纯文本 LLM、embedding、asr 均无必选依赖。"
+  ],
+  "roles": [
+    {
+      "id": "mmproj",
+      "name": "多模态投影层(mmproj)",
+      "file_patterns": [
+        "(^|/|[-_])mmproj",
+        "projector"
+      ]
+    },
+    {
+      "id": "vae",
+      "name": "VAE（变分自编码器）",
+      "file_patterns": [
+        "vae"
+      ]
+    },
+    {
+      "id": "text_encoder",
+      "name": "文本编码器（CLIP/T5/umt5 等）",
+      "file_patterns": [
+        "text[-_]encoder",
+        "(^|[-_])t5([-_]|$)",
+        "umt5",
+        "clip[-_]?l",
+        "clip[-_]?g",
+        "clip[-_]?vit",
+        "open[-_]?clip"
+      ]
+    },
+    {
+      "id": "clip_vision",
+      "name": "CLIP 视觉编码器",
+      "file_patterns": [
+        "clip[-_]?vision",
+        "clipvision"
+      ]
+    },
+    {
+      "id": "codec",
+      "name": "音频编解码器 / 音频 tokenizer",
+      "file_patterns": [
+        "codec",
+        "tokenizer",
+        "audio[-_]?encoder"
+      ]
+    },
+    {
+      "id": "vocoder",
+      "name": "声码器(vocoder)",
+      "file_patterns": [
+        "vocoder"
+      ]
+    },
+    {
+      "id": "lora",
+      "name": "LoRA / adapter 权重",
+      "file_patterns": [
+        "lora",
+        "(^|[-_])adapter([-_]|$)"
+      ]
+    }
+  ],
+  "required_by_kind": {
+    "image-gen": [
+      "vae",
+      "text_encoder"
+    ],
+    "video-gen": [
+      "vae",
+      "text_encoder"
+    ],
+    "vision-chat": [
+      "mmproj"
+    ],
+    "tts": [
+      "codec"
+    ]
+  },
+  "main_role_overrides": {
+    "image-gen": "denoiser",
+    "video-gen": "denoiser"
+  },
+  "role_names": {
+    "main": "主权重",
+    "denoiser": "去噪主干（diffusion denoiser）",
+    "shard": "分片权重",
+    "mmproj": "多模态投影层(mmproj)",
+    "vae": "VAE（变分自编码器）",
+    "text_encoder": "文本编码器（CLIP/T5/umt5 等）",
+    "clip_vision": "CLIP 视觉编码器",
+    "codec": "音频编解码器 / 音频 tokenizer",
+    "vocoder": "声码器(vocoder)",
+    "lora": "LoRA / adapter 权重"
+  },
+  "base_model_relations": {
+    "adapter": {
+      "hard": true,
+      "desc": "LoRA / adapter，必须加载到 base 模型上才能用"
+    },
+    "merge": {
+      "hard": false,
+      "desc": "由 base 合并而来，运行时不依赖 base"
+    },
+    "finetune": {
+      "hard": false,
+      "desc": "由 base 微调而来，运行时不依赖 base"
+    },
+    "quantized": {
+      "hard": false,
+      "desc": "由 base 量化而来，运行时不依赖 base"
+    },
+    "base": {
+      "hard": false,
+      "desc": "上游模型（未标注关系）"
+    }
+  }
+}

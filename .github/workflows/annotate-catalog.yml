@@ -1,0 +1,87 @@
+name: annotate-catalog
+
+# 一次性补丁：给当前 Release 的 catalog.json 补上依赖标注（files[].role / model.deps /
+# dependency_index / stats.dependency_roles / stats.deps_incomplete）。
+# 之后的全量抓取（update-catalog.yml）会直接产出这些字段。
+# 为什么放在 CI 跑：catalog.json 已 1.4 GB，手机端 json.load 会 OOM。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要标注的 Release tag（留空=最新的 catalog-*）"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: annotate-catalog
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  annotate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 下载当前 catalog
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName -q '[.[] | select(.tagName | startswith("catalog-"))][0].tagName // ""')
+          fi
+          echo "TAG=$TAG" | tee -a "$GITHUB_ENV"
+          [ -n "$TAG" ] || { echo "没找到 catalog-* Release"; exit 1; }
+          mkdir -p work
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern catalog.json --dir work --clobber
+          ls -l work/catalog.json
+
+      - name: 标注依赖
+        run: python3 scripts/annotate_catalog.py work/catalog.json
+
+      - name: 校验
+        run: |
+          python3 - <<'EOF'
+          import json
+          d = json.load(open('work/catalog.json', encoding='utf-8'))
+          assert 'dependency_index' in d, 'missing dependency_index'
+          n = sum(len(f.get('models') or []) for f in d['families'])
+          with_deps = sum(1 for f in d['families'] for m in f['models'] if 'deps' in m)
+          print('models', n, 'with_deps', with_deps)
+          print('stats', {k: d['stats'][k] for k in ('dependency_roles', 'deps_incomplete') if k in d['stats']})
+          assert with_deps == n, '有模型没标上 deps'
+          EOF
+
+      - name: 覆盖 Release 资产
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" work/catalog.json --clobber
+          NOTES=$(python3 -c "import json;d=json.load(open('work/catalog.json'));g=d['generated_at'];x=d.get('discovery',{});s=d['stats'];print('generated_at=%s  models=%s  truncated=%s  stopped_reason=%s  deps_incomplete=%s' % (g, s['models'], x.get('truncated'), x.get('stopped_reason'), s.get('deps_incomplete')))")
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "自动生成的 GGUF 索引快照（$NOTES）"
+          echo "已覆盖：$NOTES"
+
+      - name: 汇总
+        if: always()
+        run: |
+          {
+            echo "## annotate-catalog"
+            echo "- TAG: $TAG"
+            echo "- catalog 大小: $(stat -c%s work/catalog.json 2>/dev/null || echo n/a) bytes"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -216,6 +216,7 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 | `stats` | `families/models/files/gguf_files/pages/requests/skipped_repos` |
 | `families[]` | 家族数组，按总 downloads 降序，`其他/未归类` 固定最后 |
 | `taxonomy_index` | 三重分类索引：`kinds` / `architectures` / `openness`，每项含 `name`、`count`、`downloads`、`repo_ids` |
+| `dependency_index` | 依赖索引：`roles`（哪些仓库含某种角色文件）与 `kinds`（各类型完整/不完整计数） |
 
 `families[]`：`name`、`downloads`（家族总量）、`models[]`（按 downloads 降序）。
 
@@ -240,6 +241,42 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 | `quant_label` | 归一化量化标签，解析不出为 `UNKNOWN` |
 | `quant_raw` | 文件名/路径中命中的原始片段 |
 | `sha256` | 来自文件树条目的 `lfs.oid`；没有则为空字符串 |
+| `role` | 文件角色：`main` / `shard` / `denoiser` / `vae` / `text_encoder` / `mmproj` / `clip_vision` / `codec` / `vocoder` / `lora` |
+
+## 模型依赖（role / deps / dependency_index）
+
+有些 GGUF 不是独立可跑的，需要配套文件。实测来源：
+
+- **生图 / 视频模型**：GGUF 只是 denoiser，运行还需要 VAE + 文本编码器（CLIP / T5 / umt5 / Qwen3-VL 等）。
+  HF 仓库 README 原话：`A GGUF is the denoiser only, so it needs the VAE and the text encoder`。
+- **VLM（image-text-to-text）**：需要 `mmproj` 投影层才能看图，没有就只是纯文本模型。
+- **LoRA / adapter**：必须加载到 base model 上才能用（tag `base_model:adapter:...`）。
+- **TTS**：需要音频 codec / tokenizer 或 vocoder。
+- 纯文本 chat、embedding、ASR 无必选依赖。
+
+字段说明：
+
+`files[].role` 由文件名规则（`config/dependency_roles.json`）判定；未命中者为 `main`，
+`image-gen` / `video-gen` 的 main 记为 `denoiser`；分片 `-00001-of-00002.gguf` 记 `shard`。
+
+`models[].deps`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `required` | 该类型运行必需哪些槽位（`image-gen`→`vae`+`text_encoder`；`vision-chat`→`mmproj`；`tts`→`codec`） |
+| `provided` | 本仓库内提供的槽位 |
+| `missing` | 本仓库没有、需要去别处找的槽位 |
+| `complete` | 是否不缺任何槽位 |
+| `base_model`（可选） | `{repo_id, relation, hard}`；`relation` ∈ `adapter`(硬依赖)/`merge`/`finetune`/`quantized`/`base` |
+
+`dependency_index`：
+
+```
+roles: { vae: {name, count, downloads, repo_ids}, text_encoder: {...}, ... }
+kinds: { image-gen: {total, complete, incomplete, missing_slots: {text_encoder: N}}, ... }
+```
+
+`stats.dependency_roles` 与 `stats.deps_incomplete` 是对应汇总。
 
 ## 环境变量 / 参数
 
