@@ -88,7 +88,7 @@ jobs:
           else
             gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep '^catalog\.part-' | while read -r oldp; do
               gh release delete-asset "$TAG" "$oldp" -y >/dev/null 2>&1 || true
-            done
+            done || true
           fi
           gh release upload "$TAG" dist/catalog.json --clobber
           NOTES=$(python3 -c "import json;d=json.load(open('dist/catalog.json'));g=d['generated_at'];x=d.get('discovery',{});s=d['stats'];print('generated_at=%s  models=%s  truncated=%s  stopped_reason=%s  deps_incomplete=%s  split=%s  parts=%s' % (g, s['models'], x.get('truncated'), x.get('stopped_reason'), s.get('deps_incomplete'), d.get('split', False), d.get('part_count', 1)))")
