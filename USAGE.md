@@ -11,9 +11,11 @@
 
 - [30 秒上手](#30-秒上手)
 - [数据结构](#数据结构) — 顶层字段、`stats`、`models[]`、`files[]`
+- [模型依赖](#模型依赖deps--dependency_index) — `role`、`deps`、`standalone`、`component`
+- [大文件分片](#大文件分片-2-gb) — `split`、`parts[]`、合并方式
 - [三重分类怎么用](#三重分类怎么用) — `kind` / `arch` / `openness` / `taxonomy_index`
 - [常用查询配方](#常用查询配方) — 找量化、按显存筛、拼 URL、校验
-- [缓存策略](#缓存策略别每次启动都下-32-mb) — TTL、条件请求、降级
+- [缓存策略](#缓存策略别每次启动都下-16-gb) — TTL、条件请求、降级
 - [维护者：改规则](#维护者改规则) — 加家族、加分类、正则检查清单
 - [维护者：本地跑一遍](#维护者本地跑一遍) — 闸门、试跑、全量、长尾
 - [分批推进与断点续跑](#分批推进与断点续跑) — `discovery`、时间预算、cursor_state、多轮补长尾
@@ -37,14 +39,17 @@ curl -sL https://github.com/ddtftx1/gguf-catalog/releases/latest/download/catalo
 ```python
 import json
 d = json.load(open('catalog.json'))
-print(d['generated_at'])   # 2026-12-13T11:30:33Z
+print(d['generated_at'])   # 2026-12-20T11:06:18Z
 print(d['stats'])
-# {'families': 15, 'models': 498, 'files': 9937, 'gguf_files': 8188,
-#  'pages': 10, 'requests': 510, 'skipped_repos': 2,
-#  'kinds': 3, 'architectures': 2, 'openness': 2}
+# {'families': 32, 'models': 215930, 'files': 3616744, 'gguf_files': 3486852,
+#  'pages': 0, 'requests': 5755, 'skipped_repos': 1027,
+#  'kinds': 11, 'architectures': 5, 'openness': 3,
+#  'dependency_roles': 15, 'deps_incomplete': 5550}
 ```
 
-**体积提醒**：当前约 3.2 MB，随仓库数线性增长。不要每次启动都下载，见「缓存策略」。
+**体积提醒**：2026-12-20 全量快照（215,930 个模型）是 **1.59 GB**。
+如果再长大撞到 2 GB，会分片（见「大文件分片」），这时 `catalog.json` 是索引，
+要读 `split: true` 再拼 `parts[]`。不要每次启动都下载，见「缓存策略」。
 
 ---
 
@@ -57,22 +62,30 @@ catalog.json
 ├─ source / endpoint 数据来源标识与镜像地址
 ├─ stats             各项计数，用于自检与健康判断
 ├─ taxonomy_index    三重分类索引（kind / architectures / openness）
+├─ dependency_index  依赖索引：roles（含某类文件的仓库）/ kinds（完整率）
+├─ split / part_count / parts[]   仅分片时出现（见「大文件分片」）
 └─ families[]        家族分组，按总 downloads 降序，其他/未归类固定最后
-   └─ models[]       repo_id + downloads + kind + arch + openness + files
-      └─ files[]     path, file_name, size, kind, quant_label, quant_raw, sha256
+   └─ models[]       repo_id + downloads + kind + arch + openness + deps + files
+      ├─ deps         required / provided / missing / complete / standalone / component_only / optional / base_model
+      └─ files[]     path, file_name, size, kind, quant_label, quant_raw, sha256, role
 ```
+
+> **分片时 `families[]` 不含 `models` 正文**：每个 family 只剩 `{name, downloads, models(计数), parts:[...]}`，
+> 正文在 `catalog.part-NNNN.json` 里。判断办法：`catalog.json` 里看有无 `"split": true`。
 
 ### `stats` 字段
 
 | 字段 | 含义 | 怎么用 |
 | --- | --- | --- |
 | `families` | 命中的家族数 | 突然变少说明规则坏了 |
-| `models` | 仓库数 | 正常 400-500（受 `MAX_PAGES` 限制） |
+| `models` | 模型数 | 全量完成后约 215,930（2026-12-20 快照）；局部分块时看 `discovery.truncated` |
 | `files` | 文件条目总数 | 体积估算依据 |
 | `gguf_files` | 其中 `.gguf` 数量 | **为 0 则脚本拒写**，不会产出空 catalog |
 | `requests` | 本次抓取发的请求数 | 排查限流用 |
-| `skipped_repos` | 无 gguf 被跳过的仓库数 | 占 500 的 0.4% 左右属正常 |
+| `skipped_repos` | 无 gguf 被跳过的仓库数 | 约 1,027 / 215,930（~0.5%） |
 | `kinds` / `architectures` / `openness` | 三种分类各几个非空桶 | 判断分类规则是否生效 |
+| `dependency_roles` | 出现过的文件角色数（当前 15） | 低于 10 说明 role 规则没生效 |
+| `deps_incomplete` | `complete=false` 的模型数 | 依赖缺失总量 |
 
 ### `models[]` 字段
 
@@ -89,6 +102,7 @@ catalog.json
 | `arch` | str[] | **推理架构**，可多值 |
 | `openness` | str | **开源透明度** |
 | `series` | obj | 仅命中白名单时存在：`{name, org, openness}` |
+| `deps` | obj | 依赖信息，见「模型依赖」章节 |
 | `files` | obj[] | 文件列表 |
 
 ### `files[]` 字段
@@ -101,7 +115,8 @@ catalog.json
  "kind": "gguf",
  "quant_label": "IQ2_XXS",
  "quant_raw": "IQ2_XXS",
- "sha256": "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b"
+ "sha256": "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b",
+ "role": "shard"
 }
 ```
 
@@ -111,6 +126,10 @@ catalog.json
 - `kind` 取 `gguf` / `raw` / `other`。只有 `gguf` 能被 llama.cpp 直接加载。
 - `quant_label` 已归一化（`Q4_K_M`、`IQ2_XXS`、`BF16`），`quant_raw` 保留原始写法。
   **筛选用 `quant_label`**，`quant_raw` 写法不统一（`Q4_K_M` / `q4_k_m` / `Q4-K-M` 都存在）。
+- `role` 是该文件扮演的角色（`main` / `shard` / `denoiser` / `vae` / `text_encoder` / `mmproj` / `codec` /
+  `vocoder` / `clip_vision` / `vision_encoder` / `audio_encoder` / `lora` / `controlnet` / `mtp` / `draft` /
+  `eagle` / `pos_embed` / `tcdecoder`）。
+  没有 `main` / `shard` / `denoiser` → 这个仓库没有成品权重，只是组件。
 
 ---
 
@@ -134,6 +153,7 @@ catalog.json
 | `embedding` | 向量/检索模型 | RAG 检索、语义相似度、重排 |
 | `any-to-any` | 全模态模型 | 任意模态进任意模态出 |
 | `other` | 其他 | 元数据缺失或无法归类 |
+| `component` | 模型组件 | 只有 LoRA / mmproj / text_encoder / codec 等，没有可独立运行的成品权重 |
 
 判定优先级：HF `pipeline_tag` → `tags` 交集 → 仓库名/文件名正则 → `other`。
 **`other` 不等于「垃圾」**，只等于「作者没填元数据且名字看不出能力」。
@@ -177,6 +197,166 @@ for rid in idx['repo_ids'][:5]:        # 已按 downloads 降序
 
 每个桶含 `name`（中文显示名）、`count`、`downloads`（桶内总和）、`repo_ids`（降序）。
 索引只保留有命中的桶，空桶不出现。
+
+相同的思想也用在 `dependency_index`（见「模型依赖」）。
+
+---
+
+## 模型依赖（deps / dependency_index）
+
+很多 GGUF 不是能单独跑的，需要配套文件。实测几个例子：
+
+- **生图 / 视频模型**：GGUF 只是 denoiser，还要 VAE + 文本编码器（HF 仓库 README 原话：
+  `A GGUF is the denoiser only, so it needs the VAE and the text encoder`）。
+- **VLM（vision-chat）**：需要 `mmproj` 投影层才能看图。
+- **LoRA / adapter**：必须加载到 base model 上才能用。
+- **TTS**：需要音频 codec / tokenizer。
+
+### `files[].role` 角色表
+
+| role | 含义 |
+| --- | --- |
+| `main` | 成品主权重 |
+| `shard` | 分片权重（`-00001-of-00002.gguf`） |
+| `denoiser` | 扩散去噪主干（image-gen / video-gen 的主权重） |
+| `mmproj` / `projector` | 多模态投影层（VLM 必需） |
+| `vae` | 变分自编码器（生图/视频必需） |
+| `text_encoder` | 文本编码器（CLIP/T5/umt5，生图/视频必需） |
+| `clip_vision` | CLIP 视觉编码器（image-to-video 必需） |
+| `vision_encoder` | 视觉塔（VLM 另一种形态） |
+| `audio_encoder` | 音频编码器（声音克隆 TTS） |
+| `codec` / `vocoder` | 音频编解码器 / 声码器（TTS 必需） |
+| `lora` | LoRA / adapter（必须加载到 base 模型） |
+| `controlnet` | ControlNet 控制网（可选适配器） |
+| `mtp` / `draft` / `eagle` | 推测解码相关（可选） |
+| `pos_embed` / `tcdecoder` | 零散组件 |
+
+### `models[].deps`
+
+```json
+{
+  "required": ["vae", "text_encoder"],
+  "provided": ["vae"],
+  "missing": ["text_encoder"],
+  "complete": false,
+  "standalone": false,
+  "component_only": false,
+  "optional": ["controlnet"],
+  "optional_missing": ["controlnet"]
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `required` | 该模型运行必需的槽位（image-gen→vae+text_encoder；vision-chat→mmproj；tts→codec；image-to-video 再加 clip_vision） |
+| `provided` | 本仓库实际提供的槽位 |
+| `missing` | 本仓库没有、要去别处找的槽位 |
+| `complete` | `missing` 为空 |
+| `standalone` | 能否独立运行（有成品权重且 `complete`，且没有硬 `base_model` 依赖） |
+| `component_only` | 仓库里全是组件，没有成品权重 |
+| `optional` / `optional_missing` | 可选槽位（不算不完整） |
+| `base_model`（可选） | `{repo_id, relation, hard}`；relation 为 `adapter`(硬依赖) / `merge` / `finetune` / `quantized` / `base` |
+
+**重要：`complete=true` 不等于能独立跑。** 判断能不能直接拿来推理看 `standalone`。
+2,348 个「只有 LoRA」的仓库里 `required=[]`、`complete=true`，但 `standalone=false` ——
+它们要么是 LoRA（`deps.base_model.hard=true`），要么根本没有成品权重（`component_only=true`）。
+
+### `kind: component`
+
+纯组件仓库（只有 LoRA / mmproj / text_encoder / codec 等，没有 `main`/`shard`/`denoiser`）的 `kind`
+会被改成 `component`，并设 `component_only=true`、`standalone=false`。
+
+这避免了两个误判：
+
+- `darrellbest/Qwen-Image-2.1-Text-Encoder-GGUF` 的 `pipeline_tag` 是 `image-text-to-text`，
+  直接分会被归成 `vision-chat` 并标「缺 mmproj」，但它不是对话模型，是个文本编码器。
+- `rockerBOO/Qwen4-35B-A3B-heretic-ara-lora`（全是 `*-lora-*.gguf`）不该被当成 chat 模型。
+
+### `dependency_index`
+
+```python
+idx = d['dependency_index']
+print(idx['roles']['vae']['count'])            # 含 VAE 文件的仓库数
+print(idx['roles']['vae']['repo_ids'][:5])     # 降序
+print(idx['kinds']['image-gen'])               # {total, complete, incomplete, standalone, component_only, missing_slots}
+```
+
+每条 `roles.<role>` 含 `name`（中文）、`count`、`downloads`、`repo_ids`（已排序）。
+每条 `kinds.<kind>` 含 `total`、`complete`、`incomplete`、`standalone`、`component_only`、`missing_slots`。
+
+### 找“缺依赖”的模型
+
+```python
+for fam in d['families']:
+    for m in fam['models']:
+        deps = m.get('deps') or {}
+        if deps.get('missing'):
+            print(m['repo_id'], '缺', deps['missing'])
+```
+
+---
+
+## 大文件分片（> 2 GB）
+
+GitHub Release 单个资产**硬上限 2 GB**（超过会 422 拒收）。`catalog.json` 已达约 1.5 GB，
+按每秒约 6.7 KB/模型的增速，很快就会撞线。超过 `CATALOG_PART_MAX_BYTES`（默认 1,900,000,000，
+留 100 MB 余量）时自动分片。
+
+### 什么时候分
+
+```
+总大小 ≤ 1.9 GB  →  单文件 catalog.json，和以前一样，无 split 字段
+总大小 > 1.9 GB  →  按 family 粒度装箱切成 catalog.part-0001.json …
+```
+
+### 分片后的 `catalog.json` 是索引
+
+```json
+{
+  "schema": 1,
+  "generated_at": "...",
+  "split": true,
+  "part_count": 3,
+  "parts": [
+    {"file": "catalog.part-0001.json", "size": 1890000000, "sha256": "...", "models": 115000, "families": ["Qwen", "其他/未归类"]},
+    {"file": "catalog.part-0002.json", "size": 1880000000, "sha256": "...", "models": 100930, "families": ["Llama", "GLM", ...]}
+  ],
+  "families": [
+    {"name": "Qwen", "downloads": 300501560, "models": 46000, "parts": ["catalog.part-0001.json"]}
+  ],
+  "stats": {...}, "taxonomy_index": {...}, "dependency_index": {...}
+}
+```
+
+索引里保留了 `stats` / `taxonomy_index` / `dependency_index`，但 **`families[]` 只有统计没有 `models` 正文**。
+
+### 客户端怎么读
+
+```python
+idx = json.load(open('catalog.json'))
+if idx.get('split'):
+    models = []
+    for p in idx['parts']:
+        part = json.load(open(p['file']))
+        for fam in part['families']:
+            models.extend(fam.get('models') or [])
+else:
+    models = [m for f in idx['families'] for m in f['models']]
+```
+
+分片文件的结构：`{schema, generated_at, part, of, families:[{name, downloads, models:[...]}]}`。
+一个 family 不会被拆到多个分片（除非它自己就超 1.9 GB，那时会出现 `partial: true` 的同名 family 块）。
+
+### 维护端配套
+
+| 脚本 | 作用 |
+| --- | --- |
+| `scripts/split_catalog.py` | 拆分：`--in catalog.json --out-dir dist [--max-bytes N]` |
+| `scripts/merge_parts.py` | 合并：`--index catalog.json --dir . --out full.json` |
+
+`update-catalog.yml` 的 prepare 阶段如果发现基线是 `split: true` 的索引，会自动拉全部分片并合并回完整基线；
+publish 阶段先 `split_catalog.py` 再上传（会先删旧分片再传新的）。
+`annotate-catalog.yml` 同样支持分片读写。
 
 ---
 
@@ -247,8 +427,8 @@ for rid in d['taxonomy_index']['kinds'].get('vision-chat', {}).get('repo_ids', [
         print(rid)
 ```
 
-当前 top500 里 VLM 全是 `open-weights` 或 `unknown`，所以这段会输出空。这是数据事实，不是代码错。
-把 `fully-open` 换成 `open-weights` 就能看到结果。
+全量快照（215,930 个模型）里 `fully-open` 的 VLM 极少，这段大概率输出空或少。
+这是数据事实，不是代码错。把 `fully-open` 换成 `open-weights` 就能看到结果。
 
 ### 找非 Transformer 架构
 
@@ -260,8 +440,8 @@ for aid in ('mamba', 'hybrid-mamba', 'rwkv', 'linear-attention'):
         print('   ', rid)
 ```
 
-> 当前 top500 里这几个桶都是空的。这是**数据事实**而非 bug——它们排在第 500 名之后。
-> 需要覆盖长尾就把 `MAX_PAGES` 提到 30-40 重新生成一次。
+> 全量快照（2026-12-20，215,930 个模型）里这些桶已有数据（mamba / rwkv 等）。
+> 若你看到空桶，说明拿到的是截断的快照（`discovery.truncated=true`）或旧版。
 
 ### 拼下载 URL
 
@@ -296,7 +476,7 @@ assert sha256_of('local.gguf') == f['sha256']
 
 ---
 
-## 缓存策略：别每次启动都下 3.2 MB
+## 缓存策略：别每次启动都下 1.6 GB
 
 ### 最小可用版本
 
@@ -321,8 +501,9 @@ def load_catalog():
 
 ### 三个必须注意的点
 
-1. **超时要给够**。3.2 MB 在国内直连 GitHub 可能只有 14 KB/s，需要约 4 分钟。
-   默认的 30 秒会失败。建议 `timeout=300`，并支持 `Range` 续传。
+1. **超时要给够**。1.6 GB 在国内直连 GitHub 实测约几十 KB/s，要跑很久（小时级）。
+   默认的 30 秒肯定会失败。建议 `timeout` 给很大，并支持 `Range` 续传；
+   或者干脆用 `split` 的分片按需下载（见「大文件分片」）。
 2. **用 `generated_at` 判断新旧，不要用文件 mtime**。用户手动拷贝/解压会改 mtime。
 3. **失败要能降级**。缓存里有旧数据就先用旧的，别因为网络问题让整个工具不可用。
 
@@ -426,6 +607,22 @@ python3 scripts/taxonomy.py allenai/OLMo-7B Ling/RWKV-7-2.9B Qwen/Qwen2.5-VL-7B-
 3. 顺序对吗？更具体的规则必须排更前。
 4. 能不能编译？`python3 -c "import json,re;[re.compile(p,re.I) for f in json.load(open('config/taxonomy.json'))['kinds'] for p in f.get('patterns',[])]"`
 
+### 改依赖规则（`config/dependency_roles.json`）
+
+改了 `role` 规则后不必等下一周的全量抓取：dispatch 一次 `annotate-catalog.yml` 即可回填。
+
+- **`roles`**：每项 `{id, name, file_patterns}`。按数组顺序匹配，先命中先定；
+  都没命中时才是 `main`（image-gen / video-gen 记为 `denoiser`）；
+  分片 `-00001-of-00002.gguf` 总记为 `shard`。
+- **`required_by_kind`**：该 kind 必需的槽位；本仓找不到就进 `deps.missing`。
+- **`required_by_pipeline_tag`**：在 kind 基础上追加（例如 `image-to-video` 还要 `clip_vision`）。
+- **`optional_by_kind`**：可选槽位，进 `deps.optional` / `optional_missing`，不算不完整。
+- **`main_role_overrides`**：主权重叫什么（image-gen / video-gen → denoiser）。
+- **`base_model_relations`**：`{relation: {hard, desc}}`，`adapter` 为 hard。
+
+注意顺序：更具体的角色（`mmproj` / `vae` / `text_encoder` / `clip_vision`）必须排在泛化的
+`lora` / `codec` 之前。例如 `audio_encoder` 必须在 `codec` 之前（否则被 `codec` 吞）。
+
 ---
 
 ## 维护者：本地跑一遍
@@ -453,18 +650,20 @@ python3 scripts/fetch_catalog.py --max-pages 1 --page-size 12 --out /tmp/try.jso
 python3 scripts/fetch_catalog.py --out catalog.json
 ```
 
-全量约 8-9 分钟、510 个请求。**注意本地跑出来的文件不会自动发布**，发布靠 CI。
+全量（16 块串行、约 46 小时）**本地不要跑**；小范围试跑看上一节。
+**本地跑出来的文件不会自动发布**，发布靠 CI。
 
 ### 扩大覆盖面（抓长尾）
 
-默认只抓热门前 500（`MAX_PAGES=10` × `PAGE_SIZE=50`）。要看长尾（比如 mamba/RWKV）：
+默认值现在是 `MAX_PAGES=400` × `PAGE_SIZE=100` = 4 万个仓库一轮。
+长尾靠多轮断点续跑（见「分批推进与断点续跑」）——截至 2026-12-20 全量约 21.6 万个模型。
 
 ```bash
+# 小规模定向探测
 MAX_PAGES=40 PAGE_SIZE=50 python3 scripts/fetch_catalog.py --out catalog-long.json
 ```
 
-代价：请求数线性增长（约 2000 个），耗时可能超过 30 分钟，匿名限流下大概率被 429。
-**本地跑务必配 `HF_TOKEN`。**
+代价：请求数线性增长，匿名限流下大批量容易被 429。
 
 ---
 
@@ -652,14 +851,38 @@ gh workflow run update-catalog.yml --repo OWNER/gguf-catalog -f force=1
 gh workflow run update-catalog.yml --repo OWNER/gguf-catalog -f force=1 -f max_pages=1 -f page_size=12
 ```
 
-> **小规模跑会覆盖线上资产**。因为 Release tag 按 UTC 日期，`--clobber` 会用小样本替换 3.2 MB 全量。
+> **小规模跑会覆盖线上资产**。因为 Release tag 按 UTC 日期，`--clobber` 会用小样本替换全量。
 > 跑完必须用全量文件重新上传恢复，否则线上就是残缺数据。
+
+### 16 块串行（突破单 job 6 小时上限）
+
+GitHub 对**单个 job** 的硬上限是 6 小时（`timeout-minutes` 最大 360），而整个 run 上限 35 天。
+全量抓取（约 22 万仓库）按 1 请求/秒需 46 小时以上，所以拆成 16 个 chunk 串行：
+
+```
+prepare（闸门 + 拉基线） -> chunk1..chunk16（每个 4 小时） -> publish（发布）
+```
+
+- 块间用 `actions/upload-artifact` / `download-artifact` 传 `ci_state/`（catalog.json + cursor_state.json）。
+- 每块预算 `MAX_DURATION_SEC=14400` / `MAX_REQUESTS=14400`。
+- 一块跑完 `truncated=false`（`completed`）-> 后续 chunk 自动 skipped。
+- `main()` 的控制流：`pending` 非空时只做抓取不再翻列表；`pending` 空时才翻（最多 `MAX_PAGES` 页）。
+  所以每个 chunk 只做一件事，约 4 万新仓库需 3 块（翻页 -> 抓 -> 清尾）。
+- 2026-12-18~20 实测：13 块到 `completed`（16 块里后 3 块自动 skipped），共 165,648 请求 / 46.2 小时。
+
+### annotate-catalog（一次性回填）
+
+`.github/workflows/annotate-catalog.yml`（手动 dispatch）：下载当前 Release 的 catalog -> 用当前
+`config/dependency_roles.json` 重新标注 `role` / `deps` / `dependency_index` -> 校验 -> 
+`split_catalog.py`（超 1.9 GB 才分片）-> 覆盖 Release 资产。
+改了依赖规则后不必等下一周的全量抓取，dispatch 一次 5 分钟就能回填。
+它同样支持分片（先拉 part 合并，标完再分片上传）。
 
 ### 两道闸门
 
 | 闸门 | 位置 | 行为 |
 | --- | --- | --- |
-| 第一道 | `schedule` cron + `concurrency` | 每小时触发，同组串行，不会并发写 |
+| 第一道 | `schedule` cron + `concurrency` | 每周一 00:00 UTC 触发；`concurrency.group` 同组串行，不会并发写 |
 | 第二道 | `scripts/fetch_catalog.py --check-only` | 不足 `REFRESH_DAYS`（7）天且非手动时，**不发上游请求**直接 `exit 0` |
 
 第二道的基准时间是**从 Release 资产内容里读的 `generated_at`**（用 HTTP Range 只取前 4 KB），
@@ -704,11 +927,14 @@ updatedAt     2026-12-13T06:18:48Z   ← 资产被上传/覆盖的时刻
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | `stats.gguf_files == 0` | 本地跑时上游异常 | 正常情况脚本会拒写；检查是否拿到的是旧文件 |
-| `models` 远小于预期 | `MAX_PAGES` 太小 | 默认 500，属预期；要长尾调 `MAX_PAGES` |
+| `models` 远小于预期 | 快照截断（`discovery.truncated=true`）或 `MAX_PAGES` 太小 | 看 `discovery`；CI 默认 400 页 × 100 |
 | `其他/未归类` 占比很高 | 家族规则没覆盖 | 正常 37% 左右；补规则可降 |
 | `kind: other` 很多 | 作者没填 `pipeline_tag` | 正常；HF 上约 18% 仓库无此字段 |
-| `arch` 只有 `transformer`/`moe` | top500 里确实没有 mamba/RWKV | 属数据事实，需扩大抓取范围 |
+| `arch` 只有 `transformer`/`moe` | 拿到的是截断快照或旧版 | 看 `discovery.truncated` |
 | `openness: unknown` 很多 | 白名单未覆盖 | 属设计，人工维护 |
+| `kind: component` 出现 | 纯组件仓库（无成品权重） | 正常；它们只能当依赖，不能直接跑 |
+| `deps_incomplete` 大量 | 生图/视频/TTS 类的依赖本来就不在同仓 | 属事实，不是 bug |
+| `catalog.json` 变小到几 KB | 分片了：`split: true`，正文在各 `catalog.part-*.json` | 正常 |
 
 ### CI 不更新
 
@@ -764,6 +990,25 @@ HF 显示的是 LFS 的 SHA-256，和这个字段应该一致。若不一致，�
 
 只在字段不兼容变更时升（比如删字段、改类型）。**加字段不升**，客户端应该忽略未知字段。
 
+`role` / `deps` / `dependency_index` / `split` / `parts` 都是**加字段**，`schema` 仍是 `1`。
+
+**Q：`deps.complete` 是 `true`，为什么模型还是跑不起来？**
+
+`complete` 只表示「该 kind 的必需槽位都在这个仓库里」。真正能单独跑要看 `standalone`：
+LoRA 仓库 `required=[]`、`complete=true`，但 `deps.base_model.hard=true` 且 `standalone=false`；
+纯组件仓库还有 `component_only=true`。**筛能直接用的模型看 `standalone`。**
+
+**Q：`catalog.json` 打断了，JSON 里 `families[].models` 是空？（或干脆没有 models）**
+
+那是分片索引：`d.get('split') == True`。去读 `parts[].file` 里的 `catalog.part-NNNN.json`。
+判断只看 `split` 字段，不要凭 `families[].models` 是否存在来猜。
+
+**Q：为什么有些模型的 `kind` 变成了 `component`？**
+
+它们仓库里全是组件文件（只有 LoRA / mmproj / text_encoder / codec 等），没有 `main` / `shard` / `denoiser`。
+如果按 `pipeline_tag` 归类，它们会被当成对话/生图模型并报错误的「缺 mmproj」——
+实际它们根本不是成品模型。
+
 ---
 
 ## 一页速查
@@ -771,10 +1016,15 @@ HF 显示的是 LFS 的 SHA-256，和这个字段应该一致。若不一致，�
 ```
 取数据      https://github.com/ddtftx1/gguf-catalog/releases/latest/download/catalog.json
 判断新旧    d['generated_at']
+是否分片    d.get('split') is True  ->  再读 d['parts'][i]['file'] 合并
 健康检查    d['stats']['gguf_files'] > 0
 按能力筛    d['taxonomy_index']['kinds'][kind]['repo_ids']
 按架构筛    d['taxonomy_index']['architectures'][arch]['repo_ids']
 按开源度筛  d['taxonomy_index']['openness'][level]['repo_ids']
+按依赖筛    d['dependency_index']['roles'][role]['repo_ids']
+能否独跑    m['deps'].get('standalone')   （不是 complete）
+缺什么      m['deps'].get('missing')
+文件角色    f['role']   （main/shard/denoiser/vae/text_encoder/mmproj/codec/...）
 拼下载链接  {d['endpoint']}/{repo_id}/resolve/main/{quote(f['path'])}
 量化筛选    f['quant_label']   （不要用 quant_raw）
 校验        sha256(file) == f['sha256']

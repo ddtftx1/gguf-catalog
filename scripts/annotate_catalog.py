@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """annotate_catalog.py — 给现有 catalog.json 补上依赖标注（role / deps / dependency_index）。
 
-为什么单独一个脚本：catalog.json 已经 1.4 GB，手机端 json.load 会 OOM；
+为什么单独一个脚本：catalog.json 已经 1.6 GB，手机端 json.load 会 OOM；
 CI runner（ubuntu-latest 16GB RAM）跑得动。【一次性补丁工具】下一次全量抓取会把字段直接写上。
 
 幂等：已经有 deps / dependency_index 的模型不会被重算，不会改已有字段语义。

@@ -14,10 +14,13 @@
 ```
 catalog.json
 ├─ taxonomy_index       三重分类索引（kind / architectures / openness）
+├─ dependency_index     依赖索引（roles / kinds）
+├─ split / parts[]      仅在分片时出现（> 1.9 GB）
 └─ families[]           家族（Qwen / Llama / DeepSeek ...）
    └─ models[]          repo_id + downloads + last_modified
       │                 + kind / arch[] / openness（三重标签）
-      └─ files[]        每个 .gguf / raw 权重：path, size, quant_label, sha256
+      │                 + deps（required / provided / missing / standalone / component_only）
+      └─ files[]        每个 .gguf / raw 权重：path, size, quant_label, sha256, role
 ```
 
 ## 刷新策略（两道闸门）
@@ -38,10 +41,12 @@ catalog.json
 - `expand` 用重复参数（`expand=lastModified&expand=downloads&expand=likes&expand=sha`，与官方 huggingface_hub 同款），不用 PHP 风格的 `expand[]`：后者只是被兼容，不保证长期有效。它会替换默认字段集，所以 `likes` 必须显式 expand，否则恒为 0。
 - 分页用 **cursor**：从响应头 `Link` 中取 `rel="next"` 的 `cursor` 值，拼回自建参数；无 `rel="next"` 即停。不使用 `page` 参数。
 - 串行请求，间隔 ≥ `RATE_INTERVAL`（默认 1.0s，硬下限 0.5s），不并发。
-- 带 `Authorization: Bearer $HF_TOKEN` 与明确的 `User-Agent`；token 不写入日志/提交/catalog。
+- 默认**匿名**：不发 `Authorization` 头（`HF_TOKEN` 为空）。配了 Secret 才带 token；token 不写入日志/提交/catalog。
 - 429/503：解析 `RateLimit` 头的 `t=<秒>` 精确等待后重试；无该头则指数退避 + 抖动；最多 `MAX_RETRIES`（默认 3）次。
 - 单仓库 404/超时只跳过并记日志，不中断整体。
-- 只取头部页（`MAX_PAGES` 默认 10，`PAGE_SIZE` 默认 50），不做全站遍历。
+- 全站遍历靠多块串行分批完成：CI 里 `MAX_PAGES` 默认 400、`PAGE_SIZE` 100（每轮 4 万仓库），
+  单块预算 4 小时 / 14,400 请求，超时即停（`truncated=true`），下块从 `cursor_state.json` 续。
+  代码默认值仍是 10 / 50（供本地小规模试跑）。
 
 ## 匿名发现模式与分批推进
 
@@ -167,6 +172,9 @@ gh workflow run update-catalog.yml -f force=1 \
 1. `https://github.com/{owner}/gguf-catalog/releases/latest/download/catalog.json`（唯一远端通道）
 2. 工具箱内置静态 JSON（最终兑底）
 
+**如果 `catalog.json` 里 `split: true`**，它只是一个索引（`families[].models` 不在里面）：
+再按 `parts[].file` 下载 `catalog.part-NNNN.json` 合并（同 release，`releases/latest/download/<file>`）。
+
 客户端缓存 **7 天**，7 天内不重复拉取；拉取失败沿用旧缓存，不因一次请求失败而清空列表。
 
 ## 失败保留策略
@@ -213,10 +221,11 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 | `generated_at` | 生成时间（UTC，ISO8601），也是 7 天闸门的依据 |
 | `source` | 固定 `hf-mirror` |
 | `endpoint` | 实际使用的镜像地址 |
-| `stats` | `families/models/files/gguf_files/pages/requests/skipped_repos` |
+| `stats` | `families/models/files/gguf_files/pages/requests/skipped_repos/kinds/architectures/openness/dependency_roles/deps_incomplete` |
 | `families[]` | 家族数组，按总 downloads 降序，`其他/未归类` 固定最后 |
 | `taxonomy_index` | 三重分类索引：`kinds` / `architectures` / `openness`，每项含 `name`、`count`、`downloads`、`repo_ids` |
-| `dependency_index` | 依赖索引：`roles`（哪些仓库含某种角色文件）与 `kinds`（各类型完整/不完整计数） |
+| `dependency_index` | 依赖索引：`roles`（哪些仓库含某种角色文件）与 `kinds`（各类型 complete/incomplete/standalone/component_only） |
+| `split` / `part_count` / `parts[]` | 仅分片时出现；`split:true` 表示 `families[].models` 在 `catalog.part-NNNN.json` 里 |
 
 `families[]`：`name`、`downloads`（家族总量）、`models[]`（按 downloads 降序）。
 
@@ -224,7 +233,7 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 
 | 字段 | 取值 | 依据 |
 | --- | --- | --- |
-| `kind` | `chat` / `vision-chat` / `image-gen` / `video-gen` / `asr` / `tts` / `audio-chat` / `embedding` / `any-to-any` / `other` | HF `pipeline_tag` → `tags` 交集 → 名称正则 → 默认 |
+| `kind` | `chat` / `vision-chat` / `image-gen` / `video-gen` / `asr` / `tts` / `audio-chat` / `embedding` / `any-to-any` / `other` / `component` | HF `pipeline_tag` → `tags` 交集 → 名称正则 → 默认；纯组件仓库（无成品权重）改判 `component` |
 | `arch` | `transformer` / `moe` / `mamba` / `hybrid-mamba` / `rwkv` / `linear-attention`，可多值 | 仓库名 + 文件名正则 |
 | `openness` | `fully-open` / `open-weights` / `unknown` | `config/taxonomy.json` 组织白名单 |
 
@@ -241,7 +250,7 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 | `quant_label` | 归一化量化标签，解析不出为 `UNKNOWN` |
 | `quant_raw` | 文件名/路径中命中的原始片段 |
 | `sha256` | 来自文件树条目的 `lfs.oid`；没有则为空字符串 |
-| `role` | 文件角色：`main` / `shard` / `denoiser` / `vae` / `text_encoder` / `mmproj` / `clip_vision` / `codec` / `vocoder` / `lora` |
+| `role` | 文件角色：`main` / `shard` / `denoiser` / `vae` / `text_encoder` / `mmproj` / `clip_vision` / `vision_encoder` / `audio_encoder` / `codec` / `vocoder` / `lora` / `controlnet` / `mtp` / `draft` / `eagle` / `pos_embed` / `tcdecoder` |
 
 ## 模型依赖（role / deps / dependency_index）
 
@@ -306,7 +315,7 @@ kinds: { image-gen: {total, complete, incomplete, missing_slots: {text_encoder: 
 
 ### 大文件分片（> 2 GB）
 
-GitHub Release 单资产硬限 2 GB。`catalog.json` 已约 1.5 GB；超过 `CATALOG_PART_MAX_BYTES`
+GitHub Release 单资产硬限 2 GB。`catalog.json` 已约 1.6 GB（2026-12-20 快照）；超过 `CATALOG_PART_MAX_BYTES`
 （默认 1,900,000,000，留 100 MB 余量）时自动分片：
 
 - 生成 `catalog.part-0001.json` …（按 family 粒度装箱，单个 family 超限才拆 partial 块）
@@ -322,13 +331,14 @@ prepare 阶段会自动把分片合并回基线（`scripts/merge_parts.py`）。
 | --- | --- | --- |
 | `HF_ENDPOINT` | `https://hf-mirror.com` | 镜像地址 |
 | `HF_TOKEN` | 空 | 访问令牌（只从环境/Secret 读） |
-| `PAGE_SIZE` | `50` | 每页条数 |
-| `MAX_PAGES` | `10` | 最大页数（头部页策略） |
-| `MAX_MODELS` | `2000` | 仓库数安全上限 |
+| `PAGE_SIZE` | `50`（CI 用 100） | 每页条数，硬上限 100 |
+| `MAX_PAGES` | `10`（CI 用 400） | 最大页数；400 页 × 100 = 4 万仓库 |
+| `MAX_MODELS` | `2000`（CI 用 50000） | 仓库数安全上限 |
 | `RATE_INTERVAL` | `1.0` | 请求间隔秒（硬下限 0.5） |
 | `MAX_RETRIES` | `3` | 429/网络错误重试次数 |
 | `MAX_DURATION_SEC` | `14400` | 本轮时间预算（秒）。到点主动停，标 `truncated=true`、`stopped_reason=max_duration` |
-| `MAX_REQUESTS` | `5000` | 本轮请求数上限。到量即停，标 `stopped_reason=max_requests` |
+| `MAX_REQUESTS` | `5000`（CI 用 14400） | 本轮请求数上限。到量即停，标 `stopped_reason=max_requests` |
+| `CATALOG_PART_MAX_BYTES` | `1900000000` | 分片阈值（字节）；catalog 超它则按 family 切 `catalog.part-NNNN.json` |
 | `STATE_FILE` | `<repo>/cursor_state.json` | 断点状态文件路径 |
 | `BASELINE_CATALOG` | 空 | 上一版 catalog 路径，用于分批合并；CI 从 Release 下载到 `.ci/baseline.json` |
 | `REFRESH_DAYS` | `7` | 刷新周期（天） |
@@ -367,8 +377,10 @@ prepare 阶段会自动把分片合并回基线（`scripts/merge_parts.py`）。
 
 1. 镜像分页行为可能变：若 hf-mirror 不再返回 `Link: rel="next"`，脚本会在第一页后停止（宁可少取，不盲翻）。
 2. CI 出口 IP 共享：匿名限流更严。本仓库的应对是不配 token、靠时间预算分批推进，而不是提高并发或轮换出口。配了 `HF_TOKEN` 也能跑（`discovery.mode` 会变成 `token`），但非必需。
-3. `MAX_PAGES` 只覆盖头部热门前 500 个仓库（默认 10*50）。长尾靠多轮分批发现逐步收录，不保证一次跑全；任何时刻的 catalog 都只是快照。
-4. catalog 体积随仓库数线性增长（每个 gguf 文件一条），未来可考虑拆成 `index.json + families/<name>.json` 分片。
+3. 默认 `MAX_PAGES=400` × `PAGE_SIZE=100` = 每轮 4 万仓库；到 2026-12-20 全量 16 块跑完是 **215,930** 个模型。
+   任何时刻的 catalog 都只是快照，未跑完时看 `discovery.truncated`。
+4. catalog 体积随仓库数线性增长（2026-12-20 快照 1.59 GB）。超过 1.9 GB 会自动按 family 分片
+   （`catalog.part-NNNN.json` + `catalog.json` 变成索引），见 USAGE「大文件分片」。
 5. 家族/量化归类是启发式：文件名不规范的仓库会落到 `其他/未归类` 或 `UNKNOWN`。
 6. 三重标签均为启发式：`kind` 依赖 HF `pipeline_tag`，作者未填时退到 `tags` 或名称正则，仍可能落到 `other`；`arch` 靠仓库名/文件名正则；`openness` 靠组织白名单，新模型需手动维护。
 7. `kind: other`（config.json、tokenizer 等）默认不收，避免 catalog 膨胀。
@@ -377,5 +389,7 @@ prepare 阶段会自动把分片合并回基线（`scripts/merge_parts.py`）。
 10. `INCLUDE_RAW_ONLY=1` 时 catalog 会包含纯原始权重仓库（`kind=raw`，无 gguf 文件），工具箱前端必须提示“需先 convert_hf_to_gguf.py 转换”。
 11. 若 60 天内没有任何成功 catalog 提交，GitHub 会暂停 schedule；正常每周更新不会触发，若长期停更需要手动 dispatch 一次恢复。
 12. **6 小时硬上限**：workflow `timeout-minutes: 360`。脚本软上限 `MAX_DURATION_SEC` 默认 4 小时，总在硬上限之前生效；把 `max_duration_sec` 设到 21600 以上没有意义，job 会先被 GitHub 杀掉。
-13. **匿名 500 请求 / 5 分钟窗口**：这是上游硬限制。预算再大也不能突破，只能等窗口滚动。实际吞吐约 1 请求/秒（`RATE_INTERVAL=1.0`），4 小时约能发 14000 个请求，但 `MAX_REQUESTS` 默认 5000 会先到。
+13. **匿名 500 请求 / 5 分钟窗口**：这是上游硬限制。预算再大也不能突破，只能等窗口滚动。实际吞吐约 1 请求/秒（`RATE_INTERVAL=1.0`），
+    4 小时约能发 14000 个请求。CI 里 `MAX_REQUESTS` 设为 14400 与之对齐，所以块通常卡在 `max_duration` 或 `max_pages`；
+    脚本内置默认值 `5000` 只用于本地小规模试跑。
 14. **cursor_state 并发冲突**：不做跨进程锁。workflow 侧有 `concurrency.group: update-catalog`（`cancel-in-progress: false`）保证单实例串行；本地手动跑时不要与 CI 同时跑，否则后写入者覆盖先写入者，表现为断点回退（不会损坏 catalog，只是多抓一遍）。

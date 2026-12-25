@@ -3,7 +3,7 @@ name: annotate-catalog
 # 一次性补丁：给当前 Release 的 catalog.json 补上依赖标注（files[].role / model.deps /
 # dependency_index / stats.dependency_roles / stats.deps_incomplete）。
 # 之后的全量抓取（update-catalog.yml）会直接产出这些字段。
-# 为什么放在 CI 跑：catalog.json 已 1.4 GB，手机端 json.load 会 OOM。
+# 为什么放在 CI 跑：catalog.json 已 1.6 GB，手机端 json.load 会 OOM。
 
 on:
   workflow_dispatch:
