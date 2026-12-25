@@ -149,6 +149,13 @@
       "desc": "未归入以上能力类，或 metadata 缺失",
       "pipeline_tags": [],
       "tags": []
+    },
+    {
+      "id": "component",
+      "name": "模型组件",
+      "desc": "只有 LoRA / mmproj / text_encoder / codec 等组件，没有可独立运行的成品权重",
+      "pipeline_tags": [],
+      "tags": []
     }
   ],
   "architectures": [

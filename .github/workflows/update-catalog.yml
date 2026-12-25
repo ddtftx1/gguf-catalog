@@ -126,6 +126,14 @@ jobs:
           URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/catalog.json"
           if curl -sSL --max-time 300 -o "$STATE_DIR/catalog.json" "$URL" && [ -s "$STATE_DIR/catalog.json" ]; then
             echo "基线已下载：$(wc -c < "$STATE_DIR/catalog.json") bytes（tag=$TAG）"
+            # 分片索引（split=true）时：下载所有 catalog.part-*.json 再合回完整 catalog
+            if python3 -c "import json,sys; d=json.load(open('$STATE_DIR/catalog.json',encoding='utf-8')); sys.exit(0 if d.get('split') else 1)" 2>/dev/null; then
+              echo "基线是分片索引，拉取各分片并合并"
+              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'catalog.part-*.json' --dir "$STATE_DIR" --clobber || true
+              python3 scripts/merge_parts.py --index "$STATE_DIR/catalog.json" --dir "$STATE_DIR" --out "$STATE_DIR/catalog.full.json"
+              mv "$STATE_DIR/catalog.full.json" "$STATE_DIR/catalog.json"
+              echo "分片合并完成：$(wc -c < "$STATE_DIR/catalog.json") bytes"
+            fi
           else
             echo "WARN: 基线下载失败或为空，本轮不从旧数据合并"
             rm -f "$STATE_DIR/catalog.json"
@@ -444,11 +452,22 @@ jobs:
               --notes "自动生成的 GGUF 索引快照（$(date -u +%Y-%m-%dT%H:%M:%SZ)）"
           fi
 
-          cp "$STATE_DIR/catalog.json" catalog.json
-          gh release upload "$TAG" catalog.json --clobber
-          NOTES=$(python3 -c "import json;d=json.load(open('catalog.json'));g=d['generated_at'];x=d.get('discovery',{});print('generated_at=%s  models=%s  truncated=%s  stopped_reason=%s' % (g, d['stats']['models'], x.get('truncated'), x.get('stopped_reason')))")
+          # 超过 2 GB 上限就分片（split_catalog.py 自动判断：不超限则原样单文件）
+          mkdir -p dist
+          python3 scripts/split_catalog.py --in "$STATE_DIR/catalog.json" --out-dir dist
+          if python3 -c "import json,sys; d=json.load(open('dist/catalog.json',encoding='utf-8')); sys.exit(0 if d.get('split') else 1)" 2>/dev/null; then
+            echo "已分片：$(ls dist/catalog.part-*.json | wc -l) 个分片"
+            gh release upload "$TAG" dist/catalog.part-*.json --clobber
+          else
+            # 之前分过片：删掉旧分片，避免残留
+            gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep '^catalog\.part-' | while read -r oldp; do
+              gh release delete-asset "$TAG" "$oldp" -y >/dev/null 2>&1 || true
+            done
+          fi
+          gh release upload "$TAG" dist/catalog.json --clobber
+          NOTES=$(python3 -c "import json;d=json.load(open('dist/catalog.json'));g=d['generated_at'];x=d.get('discovery',{});print('generated_at=%s  models=%s  truncated=%s  stopped_reason=%s  split=%s  parts=%s' % (g, d['stats']['models'], x.get('truncated'), x.get('stopped_reason'), d.get('split', False), d.get('part_count', 1)))")
           gh release edit "$TAG" --notes "自动生成的 GGUF 索引快照（$NOTES）"
-          echo "已覆盖 catalog.json：$NOTES"
+          echo "已覆盖：$NOTES"
 
           if [ -s "$STATE_DIR/cursor_state.json" ]; then
             gh release upload "$TAG" "$STATE_DIR/cursor_state.json" --clobber

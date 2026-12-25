@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = ROOT / "config" / "dependency_roles.json"
 
 _SHARD_RE = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
+CORE_ROLES = ("main", "shard", "denoiser")
+COMPONENT_KIND = "component"
 
 
 def _compile_all(patterns):
@@ -48,6 +50,14 @@ class DependencyRules:
             for k, v in (raw.get("required_by_kind") or {}).items()
         }
         self.main_role_overrides = {str(k): str(v) for k, v in (raw.get("main_role_overrides") or {}).items()}
+        self.required_by_pipeline_tag = {
+            str(k).lower(): [str(x) for x in (v or [])]
+            for k, v in (raw.get("required_by_pipeline_tag") or {}).items()
+        }
+        self.optional_by_kind = {
+            str(k): [str(x) for x in (v or [])]
+            for k, v in (raw.get("optional_by_kind") or {}).items()
+        }
         self.role_names = {str(k): str(v) for k, v in (raw.get("role_names") or {}).items()}
         self.base_relations = {str(k): v for k, v in (raw.get("base_model_relations") or {}).items()}
 
@@ -64,31 +74,67 @@ class DependencyRules:
         return self.main_role_overrides.get(kind, "main")
 
     # ---------- model level ----------
-    def required_slots(self, kind):
-        return list(self.required_by_kind.get(kind) or [])
+    def required_slots(self, kind, pipeline_tag=""):
+        """kind 必需槽位 + pipeline_tag 细分的必需槽位（如 image-to-video 还要 clip_vision）。"""
+        slots = list(self.required_by_kind.get(kind) or [])
+        extra = self.required_by_pipeline_tag.get(str(pipeline_tag or "").strip().lower()) or []
+        for s in extra:
+            if s not in slots:
+                slots.append(s)
+        return slots
+
+    def optional_slots(self, kind):
+        return list(self.optional_by_kind.get(kind) or [])
 
     def annotate_model(self, model, kind):
-        """给 model 的 files[] 打 role，并算出 model["deps"]。原地修改，返回 deps。"""
+        """给 model 的 files[] 打 role，并算出 model["deps"]。原地修改，返回 deps。
+
+        另：若所有文件都是组件（无 main/shard/denoiser），说明这个仓库不是成品模型，
+        把 model["kind"] 改成 component，避免从 pipeline_tag 误判成对话/生图模型。
+        """
         provided = set()
+        has_core = False
         for f in model.get("files") or []:
             if not isinstance(f, dict):
                 continue
             role = self.file_role(f.get("path") or f.get("file_name") or "", kind)
             f["role"] = role
-            if role not in ("main", "shard", "denoiser"):
+            if role in CORE_ROLES:
+                has_core = True
+            else:
                 provided.add(role)
-        required = self.required_slots(kind)
-        missing = [s for s in required if s not in provided]
+        component_only = not has_core
+        if component_only:
+            # 整个仓库只有组件文件，没有成品权重：不是该 kind 的模型，不要求槽位
+            required = []
+            optional = []
+            missing = []
+            missing_optional = []
+        else:
+            required = self.required_slots(kind, model.get("pipeline_tag") or "")
+            optional = [s for s in self.optional_slots(kind) if s not in required]
+            missing = [s for s in required if s not in provided]
+            missing_optional = [s for s in optional if s not in provided]
         base = self.parse_base_model(model.get("tags"))
+        standalone = has_core and not missing
+        if base and base.get("hard"):
+            standalone = False
         deps = {
             "required": required,
             "provided": sorted(provided),
             "missing": missing,
             "complete": not missing,
+            "standalone": standalone,
+            "component_only": component_only,
         }
+        if optional:
+            deps["optional"] = optional
+            deps["optional_missing"] = missing_optional
         if base:
             deps["base_model"] = base
         model["deps"] = deps
+        if component_only and kind != COMPONENT_KIND:
+            model["kind"] = COMPONENT_KIND
         return deps
 
     def parse_base_model(self, tags):
@@ -138,8 +184,13 @@ def build_dependency_index(models, rules):
             slot["count"] += 1
             slot["downloads"] += dl
             slot["repo_ids"].append(rid)
-        ks = kinds.setdefault(kind, {"total": 0, "complete": 0, "incomplete": 0, "missing_slots": {}})
+        ks = kinds.setdefault(kind, {"total": 0, "complete": 0, "incomplete": 0,
+                                      "standalone": 0, "component_only": 0, "missing_slots": {}})
         ks["total"] += 1
+        if deps.get("standalone"):
+            ks["standalone"] = ks.get("standalone", 0) + 1
+        if deps.get("component_only"):
+            ks["component_only"] = ks.get("component_only", 0) + 1
         if deps.get("complete", True):
             ks["complete"] += 1
         else:

@@ -18,6 +18,39 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import dependencies as dependencies_mod  # noqa: E402
+import taxonomy as taxonomy_mod  # noqa: E402
+
+
+def build_taxonomy_index(models, tax):
+    """与 fetch_catalog.build_taxonomy_index 等价的最小实现（避免跨脚本 import）。"""
+    def _blank(name):
+        return {"name": name, "count": 0, "downloads": 0, "repo_ids": []}
+    kinds = {}
+    for kid, name, _pts, _tgs, _rx in tax.kinds:
+        kinds[kid] = _blank(name)
+    arches = {aid: _blank(tax.arch_names.get(aid, aid)) for aid in tax.arch_names}
+    opens = {lv: _blank(lv) for lv in ("fully-open", "open-weights", "unknown")}
+    for m in sorted(models, key=lambda x: -int(x.get("downloads") or 0)):
+        rid = m.get("repo_id") or ""
+        dl = int(m.get("downloads") or 0)
+        kid = m.get("kind") or tax.default_kind
+        slot = kinds.setdefault(kid, _blank(tax.kind_names.get(kid, kid)))
+        slot["count"] += 1
+        slot["downloads"] += dl
+        slot["repo_ids"].append(rid)
+        for aid in m.get("arch") or [tax.default_arch]:
+            aslot = arches.setdefault(aid, _blank(tax.arch_names.get(aid, aid)))
+            aslot["count"] += 1
+            aslot["downloads"] += dl
+            aslot["repo_ids"].append(rid)
+        lv = m.get("openness") or tax.default_openness
+        oslot = opens.setdefault(lv, _blank(lv))
+        oslot["count"] += 1
+        oslot["downloads"] += dl
+        oslot["repo_ids"].append(rid)
+    def _compact(d):
+        return {k: v for k, v in sorted(d.items(), key=lambda kv: -kv[1]["downloads"]) if v["count"] > 0}
+    return {"kinds": _compact(kinds), "architectures": _compact(arches), "openness": _compact(opens)}
 
 
 def main(argv=None):
@@ -45,12 +78,20 @@ def main(argv=None):
         n_annot += 1
 
     raw["dependency_index"] = dependencies_mod.build_dependency_index(models, rules)
+    # annotate_model 可能把纯组件仓库的 kind 改成 component；重建 taxonomy_index 与 stats
+    try:
+        tax = taxonomy_mod.get_taxonomy()
+        raw["taxonomy_index"] = build_taxonomy_index(models, tax)
+    except Exception as exc:  # import 失败等，不阻断 annotation
+        print("WARN: 重建 taxonomy_index 失败: %s" % exc, file=sys.stderr)
     stats = raw.get("stats")
     if isinstance(stats, dict):
         stats["dependency_roles"] = len(raw["dependency_index"]["roles"])
         stats["deps_incomplete"] = sum(
             v.get("incomplete", 0) for v in raw["dependency_index"]["kinds"].values()
         )
+        if "taxonomy_index" in raw and isinstance(raw["taxonomy_index"].get("kinds"), dict):
+            stats["kinds"] = len(raw["taxonomy_index"]["kinds"])
 
     payload = json.dumps(raw, ensure_ascii=False, indent=1) + "\n"
     tmp = dst.parent / (dst.name + ".tmp")

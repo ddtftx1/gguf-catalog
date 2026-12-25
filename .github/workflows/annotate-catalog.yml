@@ -50,6 +50,14 @@ jobs:
           mkdir -p work
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern catalog.json --dir work --clobber
           ls -l work/catalog.json
+          # 如果 catalog.json 是分片索引，先拉全部分片并合回完整文件
+          if python3 -c "import json,sys; d=json.load(open('work/catalog.json',encoding='utf-8')); sys.exit(0 if d.get('split') else 1)"; then
+            echo "检测到分片索引，下载各分片并合并"
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'catalog.part-*.json' --dir work --clobber
+            python3 scripts/merge_parts.py --index work/catalog.json --dir work --out work/catalog.full.json
+            mv work/catalog.full.json work/catalog.json
+            ls -l work/catalog.json
+          fi
 
       - name: 标注依赖
         run: python3 scripts/annotate_catalog.py work/catalog.json
@@ -72,8 +80,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" work/catalog.json --clobber
-          NOTES=$(python3 -c "import json;d=json.load(open('work/catalog.json'));g=d['generated_at'];x=d.get('discovery',{});s=d['stats'];print('generated_at=%s  models=%s  truncated=%s  stopped_reason=%s  deps_incomplete=%s' % (g, s['models'], x.get('truncated'), x.get('stopped_reason'), s.get('deps_incomplete')))")
+          mkdir -p dist
+          python3 scripts/split_catalog.py --in work/catalog.json --out-dir dist
+          if python3 -c "import json,sys; d=json.load(open('dist/catalog.json',encoding='utf-8')); sys.exit(0 if d.get('split') else 1)"; then
+            echo "已分片：$(ls dist/catalog.part-*.json | wc -l) 个分片"
+            gh release upload "$TAG" dist/catalog.part-*.json --clobber
+          else
+            gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep '^catalog\.part-' | while read -r oldp; do
+              gh release delete-asset "$TAG" "$oldp" -y >/dev/null 2>&1 || true
+            done
+          fi
+          gh release upload "$TAG" dist/catalog.json --clobber
+          NOTES=$(python3 -c "import json;d=json.load(open('dist/catalog.json'));g=d['generated_at'];x=d.get('discovery',{});s=d['stats'];print('generated_at=%s  models=%s  truncated=%s  stopped_reason=%s  deps_incomplete=%s  split=%s  parts=%s' % (g, s['models'], x.get('truncated'), x.get('stopped_reason'), s.get('deps_incomplete'), d.get('split', False), d.get('part_count', 1)))")
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes "自动生成的 GGUF 索引快照（$NOTES）"
           echo "已覆盖：$NOTES"
 
@@ -83,5 +101,5 @@ jobs:
           {
             echo "## annotate-catalog"
             echo "- TAG: $TAG"
-            echo "- catalog 大小: $(stat -c%s work/catalog.json 2>/dev/null || echo n/a) bytes"
+            echo "- catalog 大小: $(stat -c%s dist/catalog.json 2>/dev/null || stat -c%s work/catalog.json 2>/dev/null || echo n/a) bytes"
           } >> "$GITHUB_STEP_SUMMARY"

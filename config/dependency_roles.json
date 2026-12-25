@@ -48,8 +48,7 @@
       "name": "音频编解码器 / 音频 tokenizer",
       "file_patterns": [
         "codec",
-        "tokenizer",
-        "audio[-_]?encoder"
+        "tokenizer"
       ]
     },
     {
@@ -65,6 +64,63 @@
       "file_patterns": [
         "lora",
         "(^|[-_])adapter([-_]|$)"
+      ]
+    },
+    {
+      "id": "audio_encoder",
+      "name": "音频编码器（audio encoder，声音克隆 TTS 用）",
+      "file_patterns": [
+        "audio[-_]?encoder"
+      ]
+    },
+    {
+      "id": "vision_encoder",
+      "name": "视觉编码器（vision encoder，VLM 视觉塔）",
+      "file_patterns": [
+        "vision[-_]?encoder"
+      ]
+    },
+    {
+      "id": "controlnet",
+      "name": "ControlNet 控制网（生图/视频适配器）",
+      "file_patterns": [
+        "controlnet",
+        "control[-_]net"
+      ]
+    },
+    {
+      "id": "mtp",
+      "name": "多 token 预测头（MTP）",
+      "file_patterns": [
+        "(^|/)mtp[-_]"
+      ]
+    },
+    {
+      "id": "draft",
+      "name": "草稿模型 / 推测解码器（draft）",
+      "file_patterns": [
+        "draft"
+      ]
+    },
+    {
+      "id": "eagle",
+      "name": "Eagle 草稿头",
+      "file_patterns": [
+        "eagle"
+      ]
+    },
+    {
+      "id": "pos_embed",
+      "name": "位置编码（pos_embed）",
+      "file_patterns": [
+        "pos[-_]?embed"
+      ]
+    },
+    {
+      "id": "tcdecoder",
+      "name": "视频超分解码器（tcdecoder）",
+      "file_patterns": [
+        "tcdecoder"
       ]
     }
   ],
@@ -98,7 +154,16 @@
     "clip_vision": "CLIP 视觉编码器",
     "codec": "音频编解码器 / 音频 tokenizer",
     "vocoder": "声码器(vocoder)",
-    "lora": "LoRA / adapter 权重"
+    "lora": "LoRA / adapter 权重",
+    "audio_encoder": "音频编码器（audio encoder，声音克隆 TTS 用）",
+    "vision_encoder": "视觉编码器（vision encoder，VLM 视觉塔）",
+    "controlnet": "ControlNet 控制网（生图/视频适配器）",
+    "mtp": "多 token 预测头（MTP）",
+    "draft": "草稿模型 / 推测解码器（draft）",
+    "eagle": "Eagle 草稿头",
+    "pos_embed": "位置编码（pos_embed）",
+    "tcdecoder": "视频超分解码器（tcdecoder）",
+    "component": "模型组件（非独立可运行）"
   },
   "base_model_relations": {
     "adapter": {
@@ -121,5 +186,23 @@
       "hard": false,
       "desc": "上游模型（未标注关系）"
     }
+  },
+  "required_by_pipeline_tag": {
+    "image-to-video": [
+      "vae",
+      "text_encoder",
+      "clip_vision"
+    ]
+  },
+  "optional_by_kind": {
+    "tts": [
+      "audio_encoder"
+    ],
+    "video-gen": [
+      "clip_vision"
+    ],
+    "image-gen": [
+      "controlnet"
+    ]
   }
 }

@@ -267,6 +267,9 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 | `provided` | 本仓库内提供的槽位 |
 | `missing` | 本仓库没有、需要去别处找的槽位 |
 | `complete` | 是否不缺任何槽位 |
+| `standalone` | 能否独立运行：有成品权重且不缺必需槽位，并且没有硬 base_model 依赖 |
+| `component_only` | 仓库里全是组件（LoRA/mmproj/text_encoder/codec 等），没有成品权重 |
+| `optional` / `optional_missing` | 可选槽位（如 tts 的 audio_encoder、video-gen 的 clip_vision、image-gen 的 controlnet） |
 | `base_model`（可选） | `{repo_id, relation, hard}`；`relation` ∈ `adapter`(硬依赖)/`merge`/`finetune`/`quantized`/`base` |
 
 `dependency_index`：
@@ -277,6 +280,41 @@ kinds: { image-gen: {total, complete, incomplete, missing_slots: {text_encoder: 
 ```
 
 `stats.dependency_roles` 与 `stats.deps_incomplete` 是对应汇总。
+
+### 角色（role）一览
+
+| role | 含义 |
+| --- | --- |
+| `main` / `shard` / `denoiser` | 成品权重主体 / 分片 / 扩散去噪主干 |
+| `mmproj` / `projector` | 多模态投影层（VLM 必需） |
+| `vae` | 变分自编码器（生图/视频必需） |
+| `text_encoder` | 文本编码器（CLIP/T5/umt5，生图/视频必需） |
+| `clip_vision` | CLIP 视觉编码器（image-to-video 必需） |
+| `vision_encoder` | 视觉塔（VLM 另一种形态） |
+| `audio_encoder` | 音频编码器（声音克隆 TTS） |
+| `codec` / `vocoder` | 音频编解码器 / 声码器（TTS 必需） |
+| `lora` | LoRA / adapter（必须加载到 base 模型） |
+| `controlnet` | ControlNet 控制网（可选适配器） |
+| `mtp` / `draft` / `eagle` | 推测解码相关（可选） |
+| `pos_embed` / `tcdecoder` | 零散组件 |
+
+### 额外依赖规则
+
+- `required_by_pipeline_tag`：按 pipeline_tag 追加必需槽位，例如 `image-to-video` 还要 `clip_vision`。
+- `optional_by_kind`：可选槽位，列入 `deps.optional` / `deps.optional_missing`，不算不完整。
+- 纯组件仓库（只有 LoRA/mmproj/text_encoder/codec 等，没有 `main/shard/denoiser`）：`kind` 改为 `component`，`component_only=true`，`standalone=false`，不要求该 kind 的槽位。
+
+### 大文件分片（> 2 GB）
+
+GitHub Release 单资产硬限 2 GB。`catalog.json` 已约 1.5 GB；超过 `CATALOG_PART_MAX_BYTES`
+（默认 1,900,000,000，留 100 MB 余量）时自动分片：
+
+- 生成 `catalog.part-0001.json` …（按 family 粒度装箱，单个 family 超限才拆 partial 块）
+- `catalog.json` 换成**索引**：`{...元信息..., split:true, part_count, parts:[{file,size,sha256,models,families}], families:[{name,downloads,models(计数),parts}]}`
+- 未超限时 `catalog.json` 原样单文件（`split` 字段不存在）
+
+客户端若要读全量数据，先看 `catalog.json` 的 `split`：为 true 时再拉 `parts[].file` 合并。
+prepare 阶段会自动把分片合并回基线（`scripts/merge_parts.py`）。
 
 ## 环境变量 / 参数
 
