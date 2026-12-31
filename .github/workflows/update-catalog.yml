@@ -97,18 +97,21 @@ jobs:
           # P2: 只认 catalog-* 前缀的 Release，避免手建的 v1.0.0 之类干扰
           TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName -q '[.[] | select(.tagName | startswith("catalog-"))][0].tagName // ""' 2>/dev/null || true)
           LAST=""
+          LAST_TRUNCATED=""
           if [ -n "$TAG" ]; then
             URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/catalog.json"
             # P1: 用内容里的 generated_at，不是上传时间；只取前 4KB
             HEAD=$(curl -sSL --max-time 25 -r 0-4095 "$URL" 2>/dev/null || true)
             LAST=$(printf '%s' "$HEAD" | grep -o '"generated_at"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"generated_at"[[:space:]]*:[[:space:]]*"//; s/"$//' || true)
+            # 上一版是否截断快照（discovery.truncated，也在头部 4KB 里）
+            LAST_TRUNCATED=$(printf '%s' "$HEAD" | grep -o '"truncated"[[:space:]]*:[[:space:]]*\(true\|false\)' | head -1 | grep -o '\(true\|false\)$' || true)
             if [ -z "$LAST" ]; then
               LAST=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[] | select(.name == "catalog.json")][0].updatedAt // ""' 2>/dev/null || true)
               echo "WARN: generated_at 取不到，回退 asset updatedAt（${LAST:-<none>}）"
             fi
           fi
-          echo "gate baseline: ${LAST:-<none>} (tag=${TAG:-<none>})"
-          LAST_GENERATED_AT="$LAST" python3 scripts/fetch_catalog.py --check-only
+          echo "gate baseline: ${LAST:-<none>} (tag=${TAG:-<none>} truncated=${LAST_TRUNCATED:-<none>})"
+          LAST_GENERATED_AT="$LAST" LAST_TRUNCATED="$LAST_TRUNCATED" python3 scripts/fetch_catalog.py --check-only
 
       # 拉取上一版资产作为合并基线，以及上轮未跑完的断点
       - name: 恢复基线 catalog 与上轮断点

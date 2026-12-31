@@ -96,6 +96,15 @@ def env_str(name, default=""):
     return default
 
 
+def env_bool(name, default=False):
+    val = env_str(name).lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
 def env_int(name, default, minimum=None, maximum=None):
     try:
         val = int(str(os.environ.get(name, "")).strip())
@@ -503,9 +512,18 @@ def gate_should_skip(out_path, force, refresh_days):
       1. LAST_GENERATED_AT，CI 从最近一次 Release 资产头部解析（内容里的 generated_at）；
          main 分支不再存 catalog.json，这是 CI 下唯一可靠的锚点。
       2. 本地 catalog.json 的 generated_at，用于手动运行或旧布局。
+
+    例外：上一次 catalog 是截断快照（LAST_TRUNCATED=true/1）时不拦——
+    还没抓完，放行让下一轮继续续抓，否则要再等 7 天。
     """
     if force:
         return False, "强制刷新（workflow_dispatch / FORCE_REFRESH=1），忽略 7 天闸门"
+
+    # 上轮产出的是「截断快照」（discovery.truncated=true）：还没抓完，不该被 7 天闸门拦。
+    # 不放开这条：上一轮一发布 truncated 的 catalog，generated_at 就刷新，下一轮
+    # 自动触发的 schedule 直接 skip，剩下没抓的仓库要再等整整 7 天。
+    if env_bool("LAST_TRUNCATED", False):
+        return False, "上轮 catalog 未抓完（truncated=true），忽略 7 天闸门，继续续抓"
 
     baseline = parse_iso(env_str("LAST_GENERATED_AT"))
     source = "Release catalog generated_at"
@@ -859,6 +877,9 @@ def main(argv=None):
 
     prev_catalog = load_previous_catalog(out_path, args.baseline)
     prev_map = previous_models(prev_catalog)
+    # prev_map 里的 model dict 是 prev_catalog 里那些的引用（不复制）；
+    # 删掉外壳能回收旧 taxonomy_index / dependency_index 的大列表
+    del prev_catalog
     if prev_map:
         log("合并基线含 %d 个模型" % len(prev_map))
 
@@ -1019,16 +1040,21 @@ def main(argv=None):
         "families": families,
     }
 
-    payload = json.dumps(catalog, ensure_ascii=False, indent=1) + "\n"
     tmp_path = out_path.parent / (out_path.name + ".tmp")
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path.write_text(payload, encoding="utf-8")
+    # 流式写盘：整份 catalog 1.6 GB，json.dumps 成一个大字符串再多拷贝两次
+    # 会把内存顶到 16 GB runner 的线上，一 OOM 就 "lost communication"，
+    # 整块 4 小时白干（chunk10 attempt1、chunk16 attempt2 都是这样挂的）。
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(catalog, fh, ensure_ascii=False, indent=1)
+        fh.write("\n")
+    written_bytes = tmp_path.stat().st_size
     os.replace(tmp_path, out_path)
 
     log("完成：%d 个家族 / %d 个模型 / %d 个 gguf / 请求 %d 次 / %ds / truncated=%s / reason=%s"
         % (len(families), len(all_models), gguf_files, budget.requests_used,
            elapsed_sec, truncated, stopped_reason))
-    log("已写入 %s（%.1f KB）" % (out_path, len(payload.encode("utf-8")) / 1024.0))
+    log("已写入 %s（%.1f KB）" % (out_path, written_bytes / 1024.0))
 
     summary_status = "成功" if not truncated else "部分完成"
     write_summary(summary_status, "stopped_reason=%s pending_left=%d" % (stopped_reason, len(state.pending)),

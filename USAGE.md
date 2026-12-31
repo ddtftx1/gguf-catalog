@@ -883,10 +883,12 @@ prepare（闸门 + 拉基线） -> chunk1..chunk16（每个 4 小时） -> publi
 | 闸门 | 位置 | 行为 |
 | --- | --- | --- |
 | 第一道 | `schedule` cron + `concurrency` | 每周一 00:00 UTC 触发；`concurrency.group` 同组串行，不会并发写 |
-| 第二道 | `scripts/fetch_catalog.py --check-only` | 不足 `REFRESH_DAYS`（7）天且非手动时，**不发上游请求**直接 `exit 0` |
+| 第二道 | `scripts/fetch_catalog.py --check-only` | 不足 `REFRESH_DAYS`（7）天且非手动时，**不发上游请求**直接 `exit 0`；上一版 `discovery.truncated=true`（截断快照）时不拦——还没抓完，放行续抓 |
 
 第二道的基准时间是**从 Release 资产内容里读的 `generated_at`**（用 HTTP Range 只取前 4 KB），
-不是 asset 的 `updatedAt`。二者区别：
+不是 asset 的 `updatedAt`。**例外**：同一段 4 KB 头部里能读到 `discovery.truncated=true`
+（上一轮没抓完）时不拦——不放开这条的话，一发布截断快照 `generated_at` 就刷新，
+下一轮 schedule 直接被闸门 skip，剩下的仓库要再等整整 7 天。二者区别：
 
 ```
 generated_at  2026-12-13T06:07:10Z   ← 内容真正生成时刻（正确基准）

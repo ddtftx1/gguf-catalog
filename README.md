@@ -28,9 +28,9 @@ catalog.json
 | 闸门 | 位置 | 行为 |
 | --- | --- | --- |
 | 第一道 | `.github/workflows/update-catalog.yml` | cron `0 0 * * 1`，每周一 UTC 00:00 一次；不接受每日/每小时调度 |
-| 第二道 | `scripts/fetch_catalog.py` | 基准时间取自最近一次 `catalog-*` Release 资产内容里的 `generated_at`（CI 用 HTTP Range 只读前 4KB），不足 `REFRESH_DAYS`（7）天且非手动触发时**不抓取上游**，直接 `exit 0`；本地手动跑则回退读本地 `catalog.json` |
+| 第二道 | `scripts/fetch_catalog.py` | 基准时间取自最近一次 `catalog-*` Release 资产内容里的 `generated_at`（CI 用 HTTP Range 只读前 4KB），不足 `REFRESH_DAYS`（7）天且非手动触发时**不抓取上游**，直接 `exit 0`；但上一版是截断快照（`discovery.truncated=true`）时**不拦**，放行继续续抓——否则一发布 truncated 的快照，下一轮 schedule 就被闸门 skip，剩下没抓的仓库又要等 7 天。本地手动跑则回退读本地 `catalog.json` |
 
-即使 cron 漂移、被误触发、或有人手动跑，也不会在 7 天内重复索引。
+即使 cron 漂移、被误触发、或有人手动跑，也不会在 7 天内重复索引；**除非上一轮是截断快照**（`truncated=true`）——那种情况下下一轮照常续抓，不等 7 天。
 手动触发（`workflow_dispatch`）默认 `force=1`，可强制刷新；`force=0` 时仍走闸门。
 首次运行（无旧 `catalog.json`）直接抓取。
 
