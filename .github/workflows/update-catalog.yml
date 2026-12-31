@@ -190,7 +190,10 @@ jobs:
         continue-on-error: true
       - name: 本块抓取
         id: fetch
-        run: python3 scripts/fetch_catalog.py --out "$STATE_DIR/catalog.json" --state-file "$STATE_DIR/cursor_state.json" --baseline "$STATE_DIR/catalog.json"
+        # 闸门只在 prepare 判一次：skip=false 才会走到这里。这里再走一遍会拿本地
+        # ci_state/catalog.json 的 generated_at 去比 7 天，把「上轮 truncated 要续抓」
+        # 的放行又拦掉（2027-01-01 实测：chunk1 直接被「未到刷新周期」跳过）。
+        run: python3 scripts/fetch_catalog.py --force --out "$STATE_DIR/catalog.json" --state-file "$STATE_DIR/cursor_state.json" --baseline "$STATE_DIR/catalog.json"
       - name: 上传本块结果
         if: always()
         uses: actions/upload-artifact@v4
