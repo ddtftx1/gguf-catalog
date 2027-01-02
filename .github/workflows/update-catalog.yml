@@ -1,5 +1,13 @@
 name: update-catalog
 
+# 入口 workflow（wrapper）：只负责触发与调度。
+# 真正的抓取流水线在 update-catalog-run.yml（reusable workflow），
+# 每次运行由 mirror / official 两个 job 各调用一次，各自独立跑完
+# prepare → chunk1..16 → publish，各自产出自己的 Release：
+#   镜像 hf-mirror.com  -> tag 前缀 catalog-    （catalog-YYYYMMDD）
+#   官方 huggingface.co -> tag 前缀 catalog-hf  （catalog-hf-YYYYMMDD）
+# 两边 artifact 名也各自带前缀（ci-state-<prefix>），7 天闸门按各自前缀判定，互不串味。
+
 on:
   schedule:
     # 每周一 00:00 UTC，一周一次。不要改成每日/每小时。
@@ -31,7 +39,13 @@ on:
         required: false
         default: ""
         type: string
+      flavor:
+        description: "只跑哪一路（both=镜像+官方都跑，mirror=只跑 hf-mirror，official=只跑 huggingface.co）"
+        required: false
+        default: "both"
+        type: string
 
+# reusable workflow 不支持 concurrency，所以放在 wrapper。
 concurrency:
   group: update-catalog
   cancel-in-progress: false
@@ -39,476 +53,29 @@ concurrency:
 permissions:
   contents: write
 
-# 为什么拆成多个 job：
-#   GitHub 对单个 job 的硬上限是 6 小时（timeout-minutes 最大 360），
-#   但整个 workflow run 最长 35 天。HF 上含 GGUF 的仓库实测 221,735 个
-#   （2026-12-18 hf-mirror 实测；2026-11-26 Malspark 全库扫描为 226,310），
-#   按 1 请求/秒约需 60 小时以上。单 job 装不下，所以切成 16 块串行：
-#   每块跑 4 小时，块间用 artifact 传 catalog.json 与 cursor_state.json，
-#   最后统一发布一次 Release。
-#   任何一块跑完发现列表已扫到末尾（truncated=false），后续块自动跳过。
-#   按现状（done 53,988 + pending 25,937 + 未发现 141,810）推演，
-#   13 块可跑到 completed，16 块留 3 块作空转余量。
-
-env:
-  HF_ENDPOINT: https://huggingface.co
-  HF_TOKEN: ${{ secrets.HF_TOKEN }}
-  PAGE_SIZE: ${{ github.event_name == 'workflow_dispatch' && inputs.page_size || '100' }}
-  MAX_PAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.max_pages || '400' }}
-  MAX_MODELS: "50000"
-  RATE_INTERVAL: "1.0"
-  MAX_RETRIES: "3"
-  REFRESH_DAYS: "7"
-  # 每块的预算：4 小时略小于 job 硬上限 6 小时，留出 checkout/产物上传余量
-  MAX_DURATION_SEC: ${{ github.event_name == 'workflow_dispatch' && inputs.max_duration_sec || '14400' }}
-  MAX_REQUESTS: ${{ github.event_name == 'workflow_dispatch' && inputs.max_requests || '14400' }}
-  KEEP_KINDS: "gguf,raw"
-  INCLUDE_RAW_ONLY: "0"
-  FORCE_REFRESH: ${{ github.event_name == 'workflow_dispatch' && inputs.force != '0' && '1' || '0' }}
-  STATE_DIR: ci_state
-
 jobs:
-  # ------------------------------------------------------------------
-  # prepare：闸门 + 拉上一版基线，产出初始 artifact
-  # ------------------------------------------------------------------
-  prepare:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    outputs:
-      skip: ${{ steps.gate.outputs.skip }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
+  mirror:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.flavor != 'official' }}
+    uses: ./.github/workflows/update-catalog-run.yml
+    secrets: inherit
+    with:
+      endpoint: https://hf-mirror.com
+      tag_prefix: catalog
+      force: ${{ github.event_name == 'workflow_dispatch' && inputs.force || '0' }}
+      max_pages: ${{ github.event_name == 'workflow_dispatch' && inputs.max_pages || '' }}
+      page_size: ${{ github.event_name == 'workflow_dispatch' && inputs.page_size || '' }}
+      max_duration_sec: ${{ github.event_name == 'workflow_dispatch' && inputs.max_duration_sec || '' }}
+      max_requests: ${{ github.event_name == 'workflow_dispatch' && inputs.max_requests || '' }}
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: 7 天闸门检查（Range 读 catalog 头部，不抓上游）
-        id: gate
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          # P2: 只认 catalog-* 前缀的 Release，避免手建的 v1.0.0 之类干扰
-          TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName -q '[.[] | select(.tagName | startswith("catalog-"))][0].tagName // ""' 2>/dev/null || true)
-          LAST=""
-          LAST_TRUNCATED=""
-          if [ -n "$TAG" ]; then
-            URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/catalog.json"
-            # P1: 用内容里的 generated_at，不是上传时间；只取前 4KB
-            HEAD=$(curl -sSL --max-time 25 -r 0-4095 "$URL" 2>/dev/null || true)
-            LAST=$(printf '%s' "$HEAD" | grep -o '"generated_at"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | sed 's/.*"generated_at"[[:space:]]*:[[:space:]]*"//; s/"$//' || true)
-            # 上一版是否截断快照（discovery.truncated，也在头部 4KB 里）
-            LAST_TRUNCATED=$(printf '%s' "$HEAD" | grep -o '"truncated"[[:space:]]*:[[:space:]]*\(true\|false\)' | head -1 | grep -o '\(true\|false\)$' || true)
-            if [ -z "$LAST" ]; then
-              LAST=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[] | select(.name == "catalog.json")][0].updatedAt // ""' 2>/dev/null || true)
-              echo "WARN: generated_at 取不到，回退 asset updatedAt（${LAST:-<none>}）"
-            fi
-          fi
-          echo "gate baseline: ${LAST:-<none>} (tag=${TAG:-<none>} truncated=${LAST_TRUNCATED:-<none>})"
-          LAST_GENERATED_AT="$LAST" LAST_TRUNCATED="$LAST_TRUNCATED" python3 scripts/fetch_catalog.py --check-only
-
-      # 拉取上一版资产作为合并基线，以及上轮未跑完的断点
-      - name: 恢复基线 catalog 与上轮断点
-        if: steps.gate.outputs.skip == 'false'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$STATE_DIR"
-          TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 30 --json tagName -q '[.[] | select(.tagName | startswith("catalog-"))][0].tagName // ""' 2>/dev/null || true)
-          if [ -z "$TAG" ]; then
-            echo "无历史 Release，本轮为首次抓取（无基线、无断点）"
-            exit 0
-          fi
-          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/catalog.json"
-          if curl -sSL --max-time 300 -o "$STATE_DIR/catalog.json" "$URL" && [ -s "$STATE_DIR/catalog.json" ]; then
-            echo "基线已下载：$(wc -c < "$STATE_DIR/catalog.json") bytes（tag=$TAG）"
-            # 分片索引（split=true）时：下载所有 catalog.part-*.json 再合回完整 catalog
-            if python3 -c "import json,sys; d=json.load(open('$STATE_DIR/catalog.json',encoding='utf-8')); sys.exit(0 if d.get('split') else 1)" 2>/dev/null; then
-              echo "基线是分片索引，拉取各分片并合并"
-              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'catalog.part-*.json' --dir "$STATE_DIR" --clobber || true
-              python3 scripts/merge_parts.py --index "$STATE_DIR/catalog.json" --dir "$STATE_DIR" --out "$STATE_DIR/catalog.full.json"
-              mv "$STATE_DIR/catalog.full.json" "$STATE_DIR/catalog.json"
-              echo "分片合并完成：$(wc -c < "$STATE_DIR/catalog.json") bytes"
-            fi
-          else
-            echo "WARN: 基线下载失败或为空，本轮不从旧数据合并"
-            rm -f "$STATE_DIR/catalog.json"
-          fi
-          if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern cursor_state.json --dir "$STATE_DIR" 2>/dev/null && [ -s "$STATE_DIR/cursor_state.json" ]; then
-            echo "断点已恢复：$(wc -c < "$STATE_DIR/cursor_state.json") bytes"
-          else
-            echo "无上轮断点（上一轮已完成全量或首次运行），从头扫"
-            rm -f "$STATE_DIR/cursor_state.json"
-          fi
-
-      - name: 上传初始状态
-        if: steps.gate.outputs.skip == 'false'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-state
-          path: ci_state/
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 7
-
-  # ------------------------------------------------------------------
-  # chunk1..16：串行分块抓取，每块 4 小时，块间用 artifact 传状态
-  # ------------------------------------------------------------------
-  chunk1:
-    needs: prepare
-    if: needs.prepare.outputs.skip == 'false'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: &chunk_steps
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: 下载上一块的抓取状态
-        uses: actions/download-artifact@v4
-        with:
-          name: ci-state
-          path: ci_state/
-        continue-on-error: true
-      - name: 本块抓取
-        id: fetch
-        # 闸门只在 prepare 判一次：skip=false 才会走到这里。这里再走一遍会拿本地
-        # ci_state/catalog.json 的 generated_at 去比 7 天，把「上轮 truncated 要续抓」
-        # 的放行又拦掉（2027-01-01 实测：chunk1 直接被「未到刷新周期」跳过）。
-        run: python3 scripts/fetch_catalog.py --force --out "$STATE_DIR/catalog.json" --state-file "$STATE_DIR/cursor_state.json" --baseline "$STATE_DIR/catalog.json"
-      - name: 上传本块结果
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-state
-          path: ci_state/
-          if-no-files-found: ignore
-          overwrite: true
-          retention-days: 7
-      - name: 本块汇总
-        if: always()
-        run: |
-          {
-            echo ""
-            echo "### 本块结果"
-            echo ""
-            echo "| 项 | 值 |"
-            echo "| --- | --- |"
-            echo "| requests_used | ${{ steps.fetch.outputs.requests_used }} |"
-            echo "| stopped_reason | ${{ steps.fetch.outputs.stopped_reason }} |"
-            echo "| truncated | ${{ steps.fetch.outputs.truncated }} |"
-            echo "| duration_sec | ${{ steps.fetch.outputs.duration_sec }} |"
-            echo "| pending_left | ${{ steps.fetch.outputs.pending_left }} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  chunk2:
-    needs: chunk1
-    if: needs.chunk1.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk3:
-    needs: chunk2
-    if: needs.chunk2.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk4:
-    needs: chunk3
-    if: needs.chunk3.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk5:
-    needs: chunk4
-    if: needs.chunk4.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk6:
-    needs: chunk5
-    if: needs.chunk5.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk7:
-    needs: chunk6
-    if: needs.chunk6.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk8:
-    needs: chunk7
-    if: needs.chunk7.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk9:
-    needs: chunk8
-    if: needs.chunk8.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk10:
-    needs: chunk9
-    if: needs.chunk9.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk11:
-    needs: chunk10
-    if: needs.chunk10.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk12:
-    needs: chunk11
-    if: needs.chunk11.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk13:
-    needs: chunk12
-    if: needs.chunk12.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk14:
-    needs: chunk13
-    if: needs.chunk13.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk15:
-    needs: chunk14
-    if: needs.chunk14.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  chunk16:
-    needs: chunk15
-    if: needs.chunk15.outputs.truncated == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    outputs:
-      truncated: ${{ steps.fetch.outputs.truncated }}
-      stopped_reason: ${{ steps.fetch.outputs.stopped_reason }}
-      requests_used: ${{ steps.fetch.outputs.requests_used }}
-      duration_sec: ${{ steps.fetch.outputs.duration_sec }}
-      pending_left: ${{ steps.fetch.outputs.pending_left }}
-    steps: *chunk_steps
-
-  # ------------------------------------------------------------------
-  # publish：所有块结束后统一发布一次
-  # ------------------------------------------------------------------
-  publish:
-    needs: [prepare, chunk1, chunk2, chunk3, chunk4, chunk5, chunk6, chunk7, chunk8, chunk9, chunk10, chunk11, chunk12, chunk13, chunk14, chunk15, chunk16]
-    if: always() && needs.prepare.outputs.skip == 'false'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: 下载最终状态
-        uses: actions/download-artifact@v4
-        with:
-          name: ci-state
-          path: ci_state/
-        continue-on-error: true
-
-      - name: 发布 Release（catalog 与断点）
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ ! -s "$STATE_DIR/catalog.json" ]; then
-            echo "无 catalog 产出（各块均未成功抓取），保留已有资产不动"
-            exit 0
-          fi
-          TAG="catalog-$(date -u +%Y%m%d)"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG 已存在，仅覆盖资产"
-          else
-            gh release create "$TAG" --title "GGUF catalog $TAG" \
-              --notes "自动生成的 GGUF 索引快照（$(date -u +%Y-%m-%dT%H:%M:%SZ)）"
-          fi
-
-          # 超过 2 GB 上限就分片（split_catalog.py 自动判断：不超限则原样单文件）
-          mkdir -p dist
-          python3 scripts/split_catalog.py --in "$STATE_DIR/catalog.json" --out-dir dist
-          if python3 -c "import json,sys; d=json.load(open('dist/catalog.json',encoding='utf-8')); sys.exit(0 if d.get('split') else 1)" 2>/dev/null; then
-            echo "已分片：$(ls dist/catalog.part-*.json | wc -l) 个分片"
-            gh release upload "$TAG" dist/catalog.part-*.json --clobber
-          else
-            # 之前分过片：删掉旧分片，避免残留
-            gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep '^catalog\.part-' | while read -r oldp; do
-              gh release delete-asset "$TAG" "$oldp" -y >/dev/null 2>&1 || true
-            done || true
-          fi
-          gh release upload "$TAG" dist/catalog.json --clobber
-          NOTES=$(python3 -c "import json;d=json.load(open('dist/catalog.json'));g=d['generated_at'];x=d.get('discovery',{});print('generated_at=%s  models=%s  truncated=%s  stopped_reason=%s  split=%s  parts=%s' % (g, d['stats']['models'], x.get('truncated'), x.get('stopped_reason'), d.get('split', False), d.get('part_count', 1)))")
-          gh release edit "$TAG" --notes "自动生成的 GGUF 索引快照（$NOTES）"
-          echo "已覆盖：$NOTES"
-
-          if [ -s "$STATE_DIR/cursor_state.json" ]; then
-            gh release upload "$TAG" "$STATE_DIR/cursor_state.json" --clobber
-            echo "已发布 cursor_state.json（用于下一轮续跑）"
-          fi
-
-      - name: 全部块汇总
-        if: always()
-        run: |
-          {
-            echo ""
-            echo "### 分块汇总"
-            echo ""
-            echo "| 块 | requests_used | stopped_reason | truncated | duration_sec | pending_left |"
-            echo "| --- | --- | --- | --- | --- | --- |"
-            echo "| chunk1 | ${{ needs.chunk1.outputs.requests_used }} | ${{ needs.chunk1.outputs.stopped_reason }} | ${{ needs.chunk1.outputs.truncated }} | ${{ needs.chunk1.outputs.duration_sec }} | ${{ needs.chunk1.outputs.pending_left }} |"
-            echo "| chunk2 | ${{ needs.chunk2.outputs.requests_used }} | ${{ needs.chunk2.outputs.stopped_reason }} | ${{ needs.chunk2.outputs.truncated }} | ${{ needs.chunk2.outputs.duration_sec }} | ${{ needs.chunk2.outputs.pending_left }} |"
-            echo "| chunk3 | ${{ needs.chunk3.outputs.requests_used }} | ${{ needs.chunk3.outputs.stopped_reason }} | ${{ needs.chunk3.outputs.truncated }} | ${{ needs.chunk3.outputs.duration_sec }} | ${{ needs.chunk3.outputs.pending_left }} |"
-            echo "| chunk4 | ${{ needs.chunk4.outputs.requests_used }} | ${{ needs.chunk4.outputs.stopped_reason }} | ${{ needs.chunk4.outputs.truncated }} | ${{ needs.chunk4.outputs.duration_sec }} | ${{ needs.chunk4.outputs.pending_left }} |"
-            echo "| chunk5 | ${{ needs.chunk5.outputs.requests_used }} | ${{ needs.chunk5.outputs.stopped_reason }} | ${{ needs.chunk5.outputs.truncated }} | ${{ needs.chunk5.outputs.duration_sec }} | ${{ needs.chunk5.outputs.pending_left }} |"
-            echo "| chunk6 | ${{ needs.chunk6.outputs.requests_used }} | ${{ needs.chunk6.outputs.stopped_reason }} | ${{ needs.chunk6.outputs.truncated }} | ${{ needs.chunk6.outputs.duration_sec }} | ${{ needs.chunk6.outputs.pending_left }} |"
-            echo "| chunk7 | ${{ needs.chunk7.outputs.requests_used }} | ${{ needs.chunk7.outputs.stopped_reason }} | ${{ needs.chunk7.outputs.truncated }} | ${{ needs.chunk7.outputs.duration_sec }} | ${{ needs.chunk7.outputs.pending_left }} |"
-            echo "| chunk8 | ${{ needs.chunk8.outputs.requests_used }} | ${{ needs.chunk8.outputs.stopped_reason }} | ${{ needs.chunk8.outputs.truncated }} | ${{ needs.chunk8.outputs.duration_sec }} | ${{ needs.chunk8.outputs.pending_left }} |"
-            echo "| chunk9 | ${{ needs.chunk9.outputs.requests_used }} | ${{ needs.chunk9.outputs.stopped_reason }} | ${{ needs.chunk9.outputs.truncated }} | ${{ needs.chunk9.outputs.duration_sec }} | ${{ needs.chunk9.outputs.pending_left }} |"
-            echo "| chunk10 | ${{ needs.chunk10.outputs.requests_used }} | ${{ needs.chunk10.outputs.stopped_reason }} | ${{ needs.chunk10.outputs.truncated }} | ${{ needs.chunk10.outputs.duration_sec }} | ${{ needs.chunk10.outputs.pending_left }} |"
-            echo "| chunk11 | ${{ needs.chunk11.outputs.requests_used }} | ${{ needs.chunk11.outputs.stopped_reason }} | ${{ needs.chunk11.outputs.truncated }} | ${{ needs.chunk11.outputs.duration_sec }} | ${{ needs.chunk11.outputs.pending_left }} |"
-            echo "| chunk12 | ${{ needs.chunk12.outputs.requests_used }} | ${{ needs.chunk12.outputs.stopped_reason }} | ${{ needs.chunk12.outputs.truncated }} | ${{ needs.chunk12.outputs.duration_sec }} | ${{ needs.chunk12.outputs.pending_left }} |"
-            echo "| chunk13 | ${{ needs.chunk13.outputs.requests_used }} | ${{ needs.chunk13.outputs.stopped_reason }} | ${{ needs.chunk13.outputs.truncated }} | ${{ needs.chunk13.outputs.duration_sec }} | ${{ needs.chunk13.outputs.pending_left }} |"
-            echo "| chunk14 | ${{ needs.chunk14.outputs.requests_used }} | ${{ needs.chunk14.outputs.stopped_reason }} | ${{ needs.chunk14.outputs.truncated }} | ${{ needs.chunk14.outputs.duration_sec }} | ${{ needs.chunk14.outputs.pending_left }} |"
-            echo "| chunk15 | ${{ needs.chunk15.outputs.requests_used }} | ${{ needs.chunk15.outputs.stopped_reason }} | ${{ needs.chunk15.outputs.truncated }} | ${{ needs.chunk15.outputs.duration_sec }} | ${{ needs.chunk15.outputs.pending_left }} |"
-            echo "| chunk16 | ${{ needs.chunk16.outputs.requests_used }} | ${{ needs.chunk16.outputs.stopped_reason }} | ${{ needs.chunk16.outputs.truncated }} | ${{ needs.chunk16.outputs.duration_sec }} | ${{ needs.chunk16.outputs.pending_left }} |"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: 失败汇总
-        if: failure()
-        run: |
-          echo "## 抓取失败" >> "$GITHUB_STEP_SUMMARY"
-          echo "未覆盖已有 catalog.json / Release，上一版仍然有效。详见上方日志。" >> "$GITHUB_STEP_SUMMARY"
+  official:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.flavor != 'mirror' }}
+    uses: ./.github/workflows/update-catalog-run.yml
+    secrets: inherit
+    with:
+      endpoint: https://huggingface.co
+      tag_prefix: catalog-hf
+      force: ${{ github.event_name == 'workflow_dispatch' && inputs.force || '0' }}
+      max_pages: ${{ github.event_name == 'workflow_dispatch' && inputs.max_pages || '' }}
+      page_size: ${{ github.event_name == 'workflow_dispatch' && inputs.page_size || '' }}
+      max_duration_sec: ${{ github.event_name == 'workflow_dispatch' && inputs.max_duration_sec || '' }}
+      max_requests: ${{ github.event_name == 'workflow_dispatch' && inputs.max_requests || '' }}

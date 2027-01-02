@@ -3,7 +3,7 @@
 `gguf-model-manager`（llama.cpp GGUF 模型管理器 TUI）的**静态数据源**。
 
 工具箱本身不直接调用 HuggingFace API：每个终端用户都去请求 HF 会很快撞上匿名限流。
-本仓库定期从 HuggingFace API 抓取元数据（CI 直连 `https://huggingface.co`，本地手动默认 `https://hf-mirror.com`），生成 `catalog.json`，发布为 GitHub Release 资产，
+本仓库定期从 HuggingFace API 抓取元数据（CI 同时跑镜像 `https://hf-mirror.com` 与官方 `https://huggingface.co` 两条独立流水线，本地手动默认 `https://hf-mirror.com`），生成 `catalog.json`，发布为 GitHub Release 资产，
 只作为 Release 资产分发，`main` 不存 catalog。工具箱只消费静态 JSON。
 
 > **要动手用**：看 [USAGE.md](USAGE.md) —— 取数据、筛模型、三重分类怎么用、缓存策略、
@@ -27,8 +27,12 @@ catalog.json
 
 | 闸门 | 位置 | 行为 |
 | --- | --- | --- |
-| 第一道 | `.github/workflows/update-catalog.yml` | cron `0 0 * * 1`，每周一 UTC 00:00 一次；不接受每日/每小时调度 |
-| 第二道 | `scripts/fetch_catalog.py` | 基准时间取自最近一次 `catalog-*` Release 资产内容里的 `generated_at`（CI 用 HTTP Range 只读前 4KB），不足 `REFRESH_DAYS`（7）天且非手动触发时**不抓取上游**，直接 `exit 0`；但上一版是截断快照（`discovery.truncated=true`）时**不拦**，放行继续续抓——否则一发布 truncated 的快照，下一轮 schedule 就被闸门 skip，剩下没抓的仓库又要等 7 天。本地手动跑则回退读本地 `catalog.json` |
+| 第一道 | `.github/workflows/update-catalog.yml` | cron `0 0 * * 1`，每周一 UTC 00:00 一次；不接受每日/每小时调度。wrapper 里的 `mirror` / `official` 两个 job 各调用一次 `.github/workflows/update-catalog-run.yml`（reusable workflow），两条 flavor 独立跑完 prepare→chunk1..16→publish、各自发布 Release |
+| 第二道 | `scripts/fetch_catalog.py` | 基准时间取自最近一次本 flavor 的 `<TAG_PREFIX>-YYYYMMDD` Release（镜像 `catalog-*` ／ 官方 `catalog-hf-*`）资产内容里的 `generated_at`（CI 用 HTTP Range 只读前 4KB），不足 `REFRESH_DAYS`（7）天且非手动触发时**不抓取上游**，直接 `exit 0`；但上一版是截断快照（`discovery.truncated=true`）时**不拦**，放行继续续抓——否则一发布 truncated 的快照，下一轮 schedule 就被闸门 skip，剩下没抓的仓库又要等 7 天。本地手动跑则回退读本地 `catalog.json` |
+
+两个 flavor 互不干扰：镜像的 tag 形如 `catalog-YYYYMMDD`，官方的 tag 形如 `catalog-hf-YYYYMMDD`；
+7 天闸门按各自前缀分别判定（选 tag 用 `^${TAG_PREFIX}-[0-9]{8}$` 正则过滤，不会把镜像的 Release 当成官方的基线），
+块间传递状态的 artifact 名也是分开的：`ci-state-catalog` / `ci-state-catalog-hf`。
 
 即使 cron 漂移、被误触发、或有人手动跑，也不会在 7 天内重复索引；**除非上一轮是截断快照**（`truncated=true`）——那种情况下下一轮照常续抓，不等 7 天。
 手动触发（`workflow_dispatch`）默认 `force=1`，可强制刷新；`force=0` 时仍走闸门。
@@ -109,7 +113,7 @@ HF 上 `filter=gguf` 的仓库实测 **221,735** 个（2026-12-18 用 hf-mirror 
 （`timeout-minutes` 最大 360）。整个 workflow run 最长 35 天，但那是跨 job 的墙钟时间，
 不能让单个 job 超过 6 小时。
 
-因此 workflow 拆成 18 个 job（prepare + 16 块 chunk + publish）：
+因此一条 flavor 拆成 18 个 job（prepare + 16 块 chunk + publish），两条 flavor 各跑一遍：
 
 ```
 prepare（闸门 + 拉基线，~1 分钟）
@@ -117,7 +121,7 @@ prepare（闸门 + 拉基线，~1 分钟）
                                                    └─> publish（发布）
 ```
 
-- 块间用 `actions/upload-artifact` / `download-artifact` 传 `ci_state/`（含 catalog 与断点）。
+- 块间用 `actions/upload-artifact` / `download-artifact` 传 `ci_state/`（含 catalog 与断点），artifact 名为 `ci-state-<prefix>`（`ci-state-catalog` ／ `ci-state-catalog-hf`）。
 - 任一 block 跑完发现 `truncated=false`（列表扫到末尾且 pending 清空），后续块自动跳过。
 - 16 块合计约 **64 小时**理论预算。单块 4 小时 = 14,400 请求；`pending` 为空时才翻列表
   （最多 400 页 = 4 万仓库），每个 chunk 只做一件事：要么翻列表，要么消费 pending，所以 4 万新仓库要 3 块才吃得完。
@@ -187,7 +191,7 @@ gh workflow run update-catalog.yml -f force=1 \
   `catalog.json` 资产（但 `cursor_state.json` 仍会更新，保证下轮能续跑）。
 - 写入是原子的：先写 `catalog.json.tmp` 再 `os.replace`，中途崩溃不会损坏旧文件。
 - 失败原因只进 workflow 日志与 job summary，不写入 catalog。
-- 新目录第一次跑完之后，旧 Release 不会被删除，`releases/latest` 自动指向最新的那个。
+- 新目录第一次跑完之后，旧 Release 不会被删除；`releases/latest` 会指向最近发布的那一个——两条 flavor 哪个先跑完 publish 就指向哪个（两边内容相同，仅 `endpoint` / `source` 字段不同）。
 
 ## 本地手动运行（Termux / 任意 Python 3.9+）
 
@@ -370,7 +374,7 @@ prepare 阶段会自动把分片合并回基线（`scripts/merge_parts.py`）。
 - 下载/提交/发布三个步骤都用 `if: steps.gate.outputs.skip == 'false'`（fail-closed）：gate 步骤自身失败时 `skip` 是空字符串，不会被当成 true 而误放行。
 - `permissions: contents: write`：仅用于创建/更新 Release 资产，CI 已不再推 `main`。
 - `timeout-minutes: 30`：10 页 * 50 仓库 * 1s ≈ 500s，留足余量。
-- `HF_ENDPOINT` 设为 `https://huggingface.co`：GitHub runner 在海外可直连官方 API；本地手动跑不设该变量，默认仍是 `https://hf-mirror.com`。`source` 字段记录 endpoint 的域名。
+- `HF_ENDPOINT` 由调用方传入：wrapper 的 `mirror` job 传 `https://hf-mirror.com`、`official` job 传 `https://huggingface.co`；本地手动跑不设该变量，默认仍是 `https://hf-mirror.com`。`source` 字段记录 endpoint 的域名，Release notes 里也会带上 `源=$HF_ENDPOINT`。
 - `HF_TOKEN` 只通过 `env` 传给脚本，不 echo。
 - 定时任务在仓库 60 天无提交时会被 GitHub 自动暂停，届时手动跑一次或改一下文件即可恢复。
 
@@ -386,7 +390,7 @@ prepare 阶段会自动把分片合并回基线（`scripts/merge_parts.py`）。
 6. 三重标签均为启发式：`kind` 依赖 HF `pipeline_tag`，作者未填时退到 `tags` 或名称正则，仍可能落到 `other`；`arch` 靠仓库名/文件名正则；`openness` 靠组织白名单，新模型需手动维护。
 7. `kind: other`（config.json、tokenizer 等）默认不收，避免 catalog 膨胀。
 8. Release tag 按 UTC 日期：同一天多次手动刷新会覆盖当天资产（`--clobber`），跨天的 Release 不会删除。
-9. main 不存 catalog，分发只走 Release asset；jsDelivr 兑底通道已移除。7 天闸门的基准取最近一次 `catalog-*` Release 资产内容里的 `generated_at`（Range 读头部 4KB），不是 asset 的 `updatedAt`——后者是上传时间，手动覆盖/恢复资产时会失真。
+9. main 不存 catalog，分发只走 Release asset；jsDelivr 兑底通道已移除。7 天闸门的基准取本 flavor 最近一次 `<TAG_PREFIX>-YYYYMMDD` Release 资产内容里的 `generated_at`（两个 flavor 各算各的）（Range 读头部 4KB），不是 asset 的 `updatedAt`——后者是上传时间，手动覆盖/恢复资产时会失真。
 10. `INCLUDE_RAW_ONLY=1` 时 catalog 会包含纯原始权重仓库（`kind=raw`，无 gguf 文件），工具箱前端必须提示“需先 convert_hf_to_gguf.py 转换”。
 11. 若 60 天内没有任何成功 catalog 提交，GitHub 会暂停 schedule；正常每周更新不会触发，若长期停更需要手动 dispatch 一次恢复。
 12. **6 小时硬上限**：workflow `timeout-minutes: 360`。脚本软上限 `MAX_DURATION_SEC` 默认 4 小时，总在硬上限之前生效；把 `max_duration_sec` 设到 21600 以上没有意义，job 会先被 GitHub 杀掉。

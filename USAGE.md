@@ -752,7 +752,7 @@ gh workflow run update-catalog.yml -f force=1
 ```
 
 不需要手动传断点。workflow 会在「恢复基线 catalog 与上轮断点」这一步
-从最新 `catalog-*` Release 下载 `cursor_state.json`，注入到 `.ci/`。
+从本 flavor 最新 `<TAG_PREFIX>-YYYYMMDD` Release（镜像 `catalog-*` ／ 官方 `catalog-hf-*`）下载 `cursor_state.json`，注入到 `.ci/`。
 
 重复 dispatch 直到 `truncated` 变成 `false`。届时 `cursor_state.json` 会被重置为空，
 下次从头扫（因为上一轮已经确认扫到了末尾）。
@@ -796,7 +796,7 @@ MAX_DURATION_SEC=600 MAX_PAGES=100 PAGE_SIZE=50 \
 
 ### 小规模验证会污染当天资产（重要）
 
-`TAG = catalog-$(date -u +%Y%m%d)`，同一天只有一个 tag，`gh release upload --clobber` 直接覆盖。
+`TAG = ${TAG_PREFIX}-$(date -u +%Y%m%d)`（镜像 `catalog-` ／ 官方 `catalog-hf-`），同一 flavor 同一天只有一个 tag，`gh release upload --clobber` 直接覆盖。
 所以用 `max_pages=2 page_size=12` 验证流程，会把当天的全量资产换成 24 个模型的残片。
 
 规避方式（任选）：
@@ -840,7 +840,7 @@ MAX_DURATION_SEC=600 MAX_PAGES=100 PAGE_SIZE=50 \
 
 ## 维护者：CI 与发布
 
-> CI（GitHub Actions）的 workflow env 设 `HF_ENDPOINT=https://huggingface.co`，runner 在海外可直连官方 API；
+> CI（GitHub Actions）有两路：`mirror` 用 `https://hf-mirror.com`（tag 前缀 `catalog-`），`official` 用 `https://huggingface.co`（tag 前缀 `catalog-hf-`）。
 > 本地手动跑不设该变量，默认仍是 `https://hf-mirror.com`。catalog 顶层的 `source` 记录 endpoint 的域名
 > （`huggingface.co` / `hf-mirror.com`），不再是固定字符串。
 
@@ -860,6 +860,13 @@ gh workflow run update-catalog.yml --repo OWNER/gguf-catalog -f force=1 -f max_p
 > **小规模跑会覆盖线上资产**。因为 Release tag 按 UTC 日期，`--clobber` 会用小样本替换全量。
 > 跑完必须用全量文件重新上传恢复，否则线上就是残缺数据。
 
+### 两条 flavor 独立跑
+
+`update-catalog.yml` 是 wrapper：`mirror` 与 `official` 两个 job 各调用一次 `.github/workflows/update-catalog-run.yml`（reusable workflow），
+各跑一条完整流水线、各自产出 Release：镜像 tag `catalog-YYYYMMDD`，官方 tag `catalog-hf-YYYYMMDD`。
+7 天闸门按各自前缀分别判定（不会拿对方的 Release 当基线）；`releases/latest` 会指向最近发布的那个——两边内容相同，仅 `endpoint` / `source` 字段不同。
+`workflow_dispatch` 的 `flavor` 输入可选 `both`（默认）/ `mirror` / `official` 只跑一路。
+
 ### 16 块串行（突破单 job 6 小时上限）
 
 GitHub 对**单个 job** 的硬上限是 6 小时（`timeout-minutes` 最大 360），而整个 run 上限 35 天。
@@ -869,7 +876,7 @@ GitHub 对**单个 job** 的硬上限是 6 小时（`timeout-minutes` 最大 360
 prepare（闸门 + 拉基线） -> chunk1..chunk16（每个 4 小时） -> publish（发布）
 ```
 
-- 块间用 `actions/upload-artifact` / `download-artifact` 传 `ci_state/`（catalog.json + cursor_state.json）。
+- 块间用 `actions/upload-artifact` / `download-artifact` 传 `ci_state/`（catalog.json + cursor_state.json），artifact 名 `ci-state-<prefix>`（`ci-state-catalog` ／ `ci-state-catalog-hf`）。
 - 每块预算 `MAX_DURATION_SEC=14400` / `MAX_REQUESTS=14400`。
 - 一块跑完 `truncated=false`（`completed`）-> 后续 chunk 自动 skipped。
 - `main()` 的控制流：`pending` 非空时只做抓取不再翻列表；`pending` 空时才翻（最多 `MAX_PAGES` 页）。
