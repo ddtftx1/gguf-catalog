@@ -3,7 +3,7 @@
 `gguf-model-manager`（llama.cpp GGUF 模型管理器 TUI）的**静态数据源**。
 
 工具箱本身不直接调用 HuggingFace API：每个终端用户都去请求 HF 会很快撞上匿名限流。
-本仓库定期从 hf-mirror 抓取元数据，生成 `catalog.json`，发布为 GitHub Release 资产，
+本仓库定期从 HuggingFace API 抓取元数据（CI 直连 `https://huggingface.co`，本地手动默认 `https://hf-mirror.com`），生成 `catalog.json`，发布为 GitHub Release 资产，
 只作为 Release 资产分发，`main` 不存 catalog。工具箱只消费静态 JSON。
 
 > **要动手用**：看 [USAGE.md](USAGE.md) —— 取数据、筛模型、三重分类怎么用、缓存策略、
@@ -36,7 +36,7 @@ catalog.json
 
 ## 抓取约束
 
-- 数据源 `https://hf-mirror.com`，只用公开 JSON API，不解析 HTML。
+- 数据源由 `HF_ENDPOINT` 决定：CI 用 `https://huggingface.co` 直连，本地手动默认 `https://hf-mirror.com`；只用公开 JSON API，不解析 HTML。
 - 发现条件 `filter=gguf`（`search` 只作为可选补充，默认空）。
 - `expand` 用重复参数（`expand=lastModified&expand=downloads&expand=likes&expand=sha`，与官方 huggingface_hub 同款），不用 PHP 风格的 `expand[]`：后者只是被兼容，不保证长期有效。它会替换默认字段集，所以 `likes` 必须显式 expand，否则恒为 0。
 - 分页用 **cursor**：从响应头 `Link` 中取 `rel="next"` 的 `cursor` 值，拼回自建参数；无 `rel="next"` 即停。不使用 `page` 参数。
@@ -50,7 +50,7 @@ catalog.json
 
 ## 匿名发现模式与分批推进
 
-本仓库不配置 `HF_TOKEN`，全程匿名访问 hf-mirror。因此发现阶段不是「一次跑完」，
+本仓库不配置 `HF_TOKEN`，全程匿名访问上游。因此发现阶段不是「一次跑完」，
 而是「按时间预算分批推进」。理解这一点对正确消费数据很重要。
 
 ### 不保证全量覆盖
@@ -219,8 +219,8 @@ python3 scripts/families.py unsloth/Qwen4-35B-A3B-GGUF
 | --- | --- |
 | `schema` | 结构版本，当前 `1` |
 | `generated_at` | 生成时间（UTC，ISO8601），也是 7 天闸门的依据 |
-| `source` | 固定 `hf-mirror` |
-| `endpoint` | 实际使用的镜像地址 |
+| `source` | 数据源域名，由 `endpoint` 的 hostname 生成（如 `huggingface.co` / `hf-mirror.com`） |
+| `endpoint` | 实际使用的 API 地址 |
 | `stats` | `families/models/files/gguf_files/pages/requests/skipped_repos/kinds/architectures/openness/dependency_roles/deps_incomplete` |
 | `families[]` | 家族数组，按总 downloads 降序，`其他/未归类` 固定最后 |
 | `taxonomy_index` | 三重分类索引：`kinds` / `architectures` / `openness`，每项含 `name`、`count`、`downloads`、`repo_ids` |
@@ -329,7 +329,7 @@ prepare 阶段会自动把分片合并回基线（`scripts/merge_parts.py`）。
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `HF_ENDPOINT` | `https://hf-mirror.com` | 镜像地址 |
+| `HF_ENDPOINT` | `https://hf-mirror.com` | API 地址；本地手动默认 hf-mirror，CI 设为 `https://huggingface.co` 直连 |
 | `HF_TOKEN` | 空 | 访问令牌（只从环境/Secret 读） |
 | `PAGE_SIZE` | `50`（CI 用 100） | 每页条数，硬上限 100 |
 | `MAX_PAGES` | `10`（CI 用 400） | 最大页数；400 页 × 100 = 4 万仓库 |
@@ -370,12 +370,13 @@ prepare 阶段会自动把分片合并回基线（`scripts/merge_parts.py`）。
 - 下载/提交/发布三个步骤都用 `if: steps.gate.outputs.skip == 'false'`（fail-closed）：gate 步骤自身失败时 `skip` 是空字符串，不会被当成 true 而误放行。
 - `permissions: contents: write`：仅用于创建/更新 Release 资产，CI 已不再推 `main`。
 - `timeout-minutes: 30`：10 页 * 50 仓库 * 1s ≈ 500s，留足余量。
+- `HF_ENDPOINT` 设为 `https://huggingface.co`：GitHub runner 在海外可直连官方 API；本地手动跑不设该变量，默认仍是 `https://hf-mirror.com`。`source` 字段记录 endpoint 的域名。
 - `HF_TOKEN` 只通过 `env` 传给脚本，不 echo。
 - 定时任务在仓库 60 天无提交时会被 GitHub 自动暂停，届时手动跑一次或改一下文件即可恢复。
 
 ## 已知限制
 
-1. 镜像分页行为可能变：若 hf-mirror 不再返回 `Link: rel="next"`，脚本会在第一页后停止（宁可少取，不盲翻）。
+1. 上游分页行为可能变：若 endpoint 不再返回 `Link: rel="next"`，脚本会在第一页后停止（宁可少取，不盲翻）。
 2. CI 出口 IP 共享：匿名限流更严。本仓库的应对是不配 token、靠时间预算分批推进，而不是提高并发或轮换出口。配了 `HF_TOKEN` 也能跑（`discovery.mode` 会变成 `token`），但非必需。
 3. 默认 `MAX_PAGES=400` × `PAGE_SIZE=100` = 每轮 4 万仓库；到 2026-12-20 全量 16 块跑完是 **215,930** 个模型。
    任何时刻的 catalog 都只是快照，未跑完时看 `discovery.truncated`。

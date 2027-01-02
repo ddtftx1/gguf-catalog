@@ -51,7 +51,7 @@ permissions:
 #   13 块可跑到 completed，16 块留 3 块作空转余量。
 
 env:
-  HF_ENDPOINT: https://hf-mirror.com
+  HF_ENDPOINT: https://huggingface.co
   HF_TOKEN: ${{ secrets.HF_TOKEN }}
   PAGE_SIZE: ${{ github.event_name == 'workflow_dispatch' && inputs.page_size || '100' }}
   MAX_PAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.max_pages || '400' }}

@@ -59,7 +59,7 @@ print(d['stats'])
 catalog.json
 ├─ schema            int，结构版本，当前 1；字段不兼容变更时才升
 ├─ generated_at      ISO8601 UTC，内容生成时刻；也是 7 天闸门的基准
-├─ source / endpoint 数据来源标识与镜像地址
+├─ source / endpoint 数据来源域名（由 endpoint 推出）与 API 地址
 ├─ stats             各项计数，用于自检与健康判断
 ├─ taxonomy_index    三重分类索引（kind / architectures / openness）
 ├─ dependency_index  依赖索引：roles（含某类文件的仓库）/ kinds（完整率）
@@ -447,7 +447,7 @@ for aid in ('mamba', 'hybrid-mamba', 'rwkv', 'linear-attention'):
 
 ```python
 import urllib.parse
-ep   = d['endpoint']            # https://hf-mirror.com
+ep   = d['endpoint']            # 如 https://huggingface.co 或 https://hf-mirror.com
 rid  = m['repo_id']
 f    = m['files'][0]
 url  = '%s/%s/resolve/main/%s' % (ep, rid, urllib.parse.quote(f['path']))
@@ -771,6 +771,8 @@ workflow 的 `timeout-minutes: 360` 会先把 job 杀掉，被杀时不会写 ca
 
 ### 本地跑（不经 CI）
 
+本地不设 `HF_ENDPOINT` 时默认走 `https://hf-mirror.com`，产出的 `source` 也会是 `hf-mirror.com`。
+
 ```bash
 cd ~/工作区集合/gguf-catalog
 
@@ -837,6 +839,10 @@ MAX_DURATION_SEC=600 MAX_PAGES=100 PAGE_SIZE=50 \
 ---
 
 ## 维护者：CI 与发布
+
+> CI（GitHub Actions）的 workflow env 设 `HF_ENDPOINT=https://huggingface.co`，runner 在海外可直连官方 API；
+> 本地手动跑不设该变量，默认仍是 `https://hf-mirror.com`。catalog 顶层的 `source` 记录 endpoint 的域名
+> （`huggingface.co` / `hf-mirror.com`），不再是固定字符串。
 
 ### 触发方式
 
@@ -943,7 +949,7 @@ updatedAt     2026-12-13T06:18:48Z   ← 资产被上传/覆盖的时刻
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | 日志 `未到刷新周期` | 7 天闸门生效 | 需 `force=1` |
-| 日志 `Link 头无 rel=next` | 镜像分页行为变了 | 正常终止，不会盲翻 |
+| 日志 `Link 头无 rel=next` | 上游分页行为变了 | 正常终止，不会盲翻 |
 | `HTTP 429` 频繁 | 未配 `HF_TOKEN` 或并发过高 | 配 Secret；别降 `RATE_INTERVAL` |
 | schedule 不再触发 | 60 天无成功提交，GitHub 暂停 | 手动 dispatch 一次恢复 |
 

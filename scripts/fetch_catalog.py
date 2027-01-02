@@ -1011,7 +1011,7 @@ def main(argv=None):
     catalog = {
         "schema": SCHEMA_VERSION,
         "generated_at": iso(now_utc()),
-        "source": "hf-mirror",
+        "source": (urllib.parse.urlparse(endpoint).hostname or "").removeprefix("www."),
         "endpoint": endpoint,
         "discovery": {
             "mode": "anonymous" if not token else "token",
